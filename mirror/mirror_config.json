@@ -1,0 +1,49 @@
+{
+  "LogRoot": "E:\\mir_logs",
+  "StopOnJobError": false,
+  "Defaults": {
+    "LargeFileThresholdBytes": 10485760,
+    "LargeThreads": 4,
+    "SmallThreads": 32,
+    "UseDefenderExclusion": true,
+    "UseFft": false
+  },
+  "GlobalExcludeDirs": [
+    "$RECYCLE.BIN",
+    "System Volume Information",
+    "__pycache__"
+  ],
+  "GlobalExcludeFiles": [
+    "*.pyc"
+  ],
+  "Jobs": [
+    {
+      "Name": "D_to_E",
+      "Enabled": true,
+      "Source": "D:\\",
+      "Target": "E:\\mir_D",
+      "ExpectedSourceLabel": "",
+      "ExpectedSourceSerial": "",
+      "ExpectedTargetLabel": "",
+      "ExpectedTargetSerial": "",
+      "ExcludeDirs": [
+        "D:\\Dropbox\\.dropbox.cache"
+      ],
+      "ExcludeFiles": []
+    },
+    {
+      "Name": "H_to_E",
+      "Enabled": true,
+      "Source": "H:\\",
+      "Target": "E:\\mir_H",
+      "ExpectedSourceLabel": "",
+      "ExpectedSourceSerial": "",
+      "ExpectedTargetLabel": "",
+      "ExpectedTargetSerial": "",
+      "LargeThreads": 4,
+      "SmallThreads": 32,
+      "ExcludeDirs": [],
+      "ExcludeFiles": []
+    }
+  ]
+}

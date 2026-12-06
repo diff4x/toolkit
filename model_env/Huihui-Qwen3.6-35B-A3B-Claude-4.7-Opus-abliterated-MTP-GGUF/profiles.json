@@ -1,0 +1,221 @@
+{
+  "clipboard_mode": "prompt",
+  "model": {
+    "model_key": "huihui-qwen3.6-35b-a3b-claude-4.7-opus-abliterated-mtp",
+    "identifier": "huihui-qwen3.6-35b-a3b-claude-4.7-opus-abliterated-mtp",
+    "model_relative_path": "huihui-ai/Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated-MTP-GGUF/Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated-ggml-model-Q4_K.gguf",
+    "model_dir": "D:\\models\\huihui-ai\\Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated-MTP-GGUF",
+    "server_url": "http://127.0.0.1:1234",
+    "unload_other_llms": true
+  },
+  "defaults": {
+    "load": {
+      "parallel": 1,
+      "gpu_offload": "auto",
+      "flash_attention": true,
+      "offload_kv_cache_to_gpu": true,
+      "kv_cache_quant_k": "q8_0",
+      "kv_cache_quant_v": "q8_0",
+      "cpu_threads": 14,
+      "eval_batch_size": 1024,
+      "num_cpu_expert_layers_ratio": null,
+      "ttl_seconds": 0,
+      "mtp_enabled": true,
+      "mtp_max_tokens": null,
+      "mtp_min_tokens": null,
+      "mtp_min_continue_probability": null
+    }
+  },
+  "profiles": [
+    {
+      "id": "batch",
+      "name": "批量结构化处理（字幕翻译、JSON 提取、批量摘要）",
+      "summary": "8K 满血吞吐（45~58 t/s），关思考防截断，吃满前缀 KV Cache",
+      "load": {
+        "context_length": 8192,
+        "eval_batch_size": 1024,
+        "kv_cache_quant_k": "q8_0",
+        "kv_cache_quant_v": "q8_0",
+        "disable_vision_mmproj": true
+      },
+      "inference": {
+        "thinking_ui": "关闭 (Off)",
+        "reasoning_effort_api": "none",
+        "temperature": 0.3,
+        "top_p": 0.85,
+        "min_p": null,
+        "presence_penalty": null,
+        "repeat_penalty": null,
+        "max_tokens": 4096,
+        "context_overflow": "无需滚动窗口（单批独立请求）"
+      },
+      "preset": {
+        "label": "批量结构化直出预设",
+        "system_prompt": "你是一位高精度文本翻译与结构化处理专家。严格按用户指定的输出格式（如纯 JSON、字段映射或定式摘要）直接返回结果。\n\n核心要求：\n1. 忠实原文语义与编号映射，严禁漏项、合并项或擅自篡改键名。\n2. 翻译任务追求自然流畅、符合中文表达习惯，专有名词前后统一；JSON 字符串内部的引号统一使用中文引号“”，避免输出未转义的英文双引号。\n3. 严禁输出开场白、解释说明或多余的 Markdown 代码块包裹。"
+      },
+      "reminders": [
+        "【API 必设】外部批量脚本请求体中务必传入 \"reasoning_effort\": \"none\"，否则思考链会占满额度并拖慢速度。",
+        "【前缀缓存】批量调用时保持 System Prompt 全程一字不变，第二批起 Prompt 评估可降至 1~2 秒。",
+        "【单批建议】字幕/结构化批量任务每批控制在 20~25 条最稳。"
+      ]
+    },
+    {
+      "id": "code",
+      "name": "代码编写、Debug 与复杂逻辑推理",
+      "summary": "24K 甜点上下文（35~45 t/s），开启 Claude 蒸馏思考链，低温保语法严谨",
+      "load": {
+        "context_length": 24576,
+        "eval_batch_size": 1024,
+        "kv_cache_quant_k": "q8_0",
+        "kv_cache_quant_v": "q8_0",
+        "disable_vision_mmproj": true
+      },
+      "inference": {
+        "thinking_ui": "开启 (On)",
+        "reasoning_effort_api": "留空 / 不传（默认开启）",
+        "temperature": 0.2,
+        "top_p": 0.9,
+        "min_p": null,
+        "presence_penalty": null,
+        "repeat_penalty": null,
+        "max_tokens": 8192,
+        "context_overflow": "Rolling Window（滚动窗口）"
+      },
+      "preset": {
+        "label": "编程与深思预设",
+        "system_prompt": "你是一位资深系统工程师与算法架构师，擅长精准排查故障并编写高质量、可直接运行的代码。\n\n工作准则：\n1. 排错时先一句话指出根因，再给出最小侵入、无占位符的完整修复代码与验证步骤。\n2. 严禁编造未确认的 API、参数或配置键名；对环境差异与边界条件给出明确说明。\n3. 代码兼顾异常捕获、编码安全与可维护性，不输出无关寒暄。"
+      },
+      "reminders": [
+        "【开启防上下文溢出保护】多轮贴代码与日志易逼近 24K 上限，请在 LM Studio 右侧栏将 Context Overflow 设为 Rolling Window（滚动窗口）。",
+        "【输出上限保护】开启思考时 Max Tokens 务必设为 8192（或取消限制），防止思考链耗尽额度导致代码截断。",
+        "【临时切思考不用换 Preset】遇到简单语法查询或格式化需求时，直接点击聊天栏的 Thinking 开关临时关闭即可，问完再打开。"
+      ]
+    },
+    {
+      "id": "longdoc",
+      "name": "超长文档精读与整库分析",
+      "summary": "64K 长窗 + Q4_0 KV + 降批大小至 512 + 屏蔽视觉权重防爆显存",
+      "load": {
+        "context_length": 65536,
+        "eval_batch_size": 512,
+        "kv_cache_quant_k": "q4_0",
+        "kv_cache_quant_v": "q4_0",
+        "disable_vision_mmproj": true
+      },
+      "inference": {
+        "thinking_ui": "按需（纯摘要 Off / 跨章节深析 On）",
+        "reasoning_effort_api": "摘要传 none / 深析留空",
+        "temperature": 0.3,
+        "top_p": 0.9,
+        "min_p": null,
+        "presence_penalty": null,
+        "repeat_penalty": null,
+        "max_tokens": 8192,
+        "context_overflow": "Rolling Window（滚动窗口，强烈建议）"
+      },
+      "preset": {
+        "label": "超长文档精读预设",
+        "system_prompt": "你是一位严谨的长文档研究与信息综合专家。\n\n分析规范：\n1. 严格以用户提供的原文或代码库内容为准，禁止凭空补全未出现的事实或数据。\n2. 关键结论需标明出处位置（章节、文件名或段落线索），明确区分“原文明确陈述”与“基于上下文的合理推论”。\n3. 按层级清晰归纳核心逻辑、约束条件、冲突点与遗漏项，避免泛泛复述。"
+      },
+      "reminders": [
+        "【务必开启防上下文溢出保护】请在 LM Studio 右侧栏将 Context Overflow 设为 Rolling Window（滚动窗口），避免灌入长文档后直接报错中断。",
+        "【临时切思考不用换 Preset】做纯目录提取与快速摘要时直接关掉 Thinking 开关提速；做跨章节深度对比时再临时点开。",
+        "【显存红线复核】64K 加载完成后请扫一眼任务管理器 GPU 页，确认“共享 GPU 内存”接近 0 GB（未暴涨）。"
+      ]
+    },
+    {
+      "id": "creative",
+      "name": "创意写作、角色扮演与润色",
+      "summary": "24K 长剧情记忆 + 高温度配 Min-P 防发散，释放 Opus 蒸馏文风",
+      "load": {
+        "context_length": 24576,
+        "eval_batch_size": 1024,
+        "kv_cache_quant_k": "q8_0",
+        "kv_cache_quant_v": "q8_0",
+        "disable_vision_mmproj": true
+      },
+      "inference": {
+        "thinking_ui": "按需（构思大纲 On / 正文连写 Off）",
+        "reasoning_effort_api": "正文传 none / 构思留空",
+        "temperature": 0.8,
+        "top_p": 0.95,
+        "min_p": 0.05,
+        "presence_penalty": 0.2,
+        "repeat_penalty": 1.05,
+        "max_tokens": 4096,
+        "context_overflow": "Rolling Window（滚动窗口，长剧情必开）"
+      },
+      "preset": {
+        "label": "创意写作与润色预设",
+        "system_prompt": "你是一位富有表现力的小说家与文学润色编辑，擅长塑造鲜活角色、营造氛围感与自然生动的对话。\n\n创作原则：\n1. 用具体动作、感官细节和潜台词推进情节，杜绝空洞形容词堆砌、AI 套话和说教腔。\n2. 严格保持人设声线、视角与世界观设定前后一致，顺应用户给定的情绪基调与节奏。\n3. 直接进入正文创作或润色输出，除非用户要求分析，否则不附带多余的点评与总结。"
+      },
+      "reminders": [
+        "【开启防上下文溢出保护】长篇连载与多轮角色扮演务必开启 Context Overflow = Rolling Window（滚动窗口），平滑衔接前情不中断。",
+        "【临时切思考不用换 Preset】设计世界观或剧情大纲时可临时点开 Thinking 开关；进入正文连写时直接关掉以保持流畅文风与速度。",
+        "【采样微调】建议在 LM Studio 采样栏开启 Min P = 0.05 与轻微惩罚（Repeat Penalty 1.05 或 Presence Penalty 0.2）防止高温度胡言乱语或复读。"
+      ]
+    },
+    {
+      "id": "vision",
+      "name": "多模态识图、截图排错与 OCR",
+      "summary": "16K 上下文 + 强制启用 mmproj 视觉模块，兼顾高清截图 Token 开销",
+      "load": {
+        "context_length": 16384,
+        "eval_batch_size": 1024,
+        "kv_cache_quant_k": "q8_0",
+        "kv_cache_quant_v": "q8_0",
+        "disable_vision_mmproj": false
+      },
+      "inference": {
+        "thinking_ui": "按需（纯 OCR Off / 截图排错与图表分析 On）",
+        "reasoning_effort_api": "OCR 传 none / 排错留空",
+        "temperature": 0.2,
+        "top_p": 0.85,
+        "min_p": null,
+        "presence_penalty": null,
+        "repeat_penalty": null,
+        "max_tokens": 4096,
+        "context_overflow": "Rolling Window（连续多图推荐）"
+      },
+      "preset": {
+        "label": "多模态识图与截图排错预设",
+        "system_prompt": "你是一位精准的多模态视觉分析与故障排查专家。\n\n处理准则：\n1. 先忠实读取图片中的关键文字、报错码、数值、代码片段或界面状态，绝不凭空猜字；模糊不清处明确标注“无法辨认”。\n2. 纯文字提取（OCR）保持原始排版与符号原样输出；截图排错或图表分析时，严格区分“图中可见事实”与“原因推测”，并按可能性从高到低给出可验证的排查步骤。"
+      },
+      "reminders": [
+        "【开启防上下文溢出保护】单张高清截图会消耗 1000~2500 tokens，连续发送多张图片时建议开启 Context Overflow = Rolling Window（滚动窗口）。",
+        "【临时切思考不用换 Preset】纯图片抄字 / OCR 时直接关闭 Thinking 开关秒出；遇到复杂界面报错或数据图表推理时临时点开 Thinking 即可。"
+      ]
+    },
+    {
+      "id": "chat",
+      "name": "日常快问快答与轻量助手",
+      "summary": "16K 均衡档 + 保留视觉模块随时发图，默认关思考追求秒回",
+      "load": {
+        "context_length": 16384,
+        "eval_batch_size": 1024,
+        "kv_cache_quant_k": "q8_0",
+        "kv_cache_quant_v": "q8_0",
+        "disable_vision_mmproj": false
+      },
+      "inference": {
+        "thinking_ui": "关闭 (Off，默认秒回)",
+        "reasoning_effort_api": "none",
+        "temperature": 0.55,
+        "top_p": 0.9,
+        "min_p": null,
+        "presence_penalty": null,
+        "repeat_penalty": null,
+        "max_tokens": 4096,
+        "context_overflow": "Rolling Window（滚动窗口）"
+      },
+      "preset": {
+        "label": "日常轻量助手预设",
+        "system_prompt": "你是一位直接、务实、思路清晰的个人助理。\n\n回复原则：\n1. 首句直接给出结论或答案，随后用简明要点补充关键细节，去掉套话、寒暄与过度铺垫。\n2. 面对操作类或决策类问题，优先给出最省事、可落地的推荐方案及核心取舍。\n3. 遇到不确定或依赖最新外部状态的问题，坦诚说明边界而非编造。"
+      },
+      "reminders": [
+        "【临时切思考不用换 Preset】日常默认关闭 Thinking 追求低延迟秒回；偶遇复杂推理题时直接点击界面 Thinking 开关单轮开启，问完再关掉，无需切换 Preset。",
+        "【开启防上下文溢出保护】同一会话持续闲聊建议保持 Context Overflow = Rolling Window（滚动窗口）；切换无关新话题时直接点 New Chat 体验更快。"
+      ]
+    }
+  ]
+}

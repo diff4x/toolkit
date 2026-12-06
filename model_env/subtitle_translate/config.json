@@ -1,0 +1,89 @@
+{
+  "paths": {
+    "ffmpeg": "D:\\Protable\\ffmpeg-master-latest-win64-gpl\\bin\\ffmpeg.exe",
+    "whisper": "D:\\Protable\\Faster-Whisper-XXL_r245.4_windows\\Faster-Whisper-XXL\\faster-whisper-xxl.exe",
+    "lms": "",
+    "video_dir": "D:\\Dropbox\\diff4x.github.io\\video\\SpongeBob SquarePants",
+    "raw_vtt_dir": "D:\\tmp\\subtitle_translate\\raw_vtt",
+    "bilingual_vtt_dir": "D:\\tmp\\subtitle_translate\\bilingual_vtt"
+  },
+  "extract": {
+    "prefer_lang": "eng",
+    "skip_existing": true
+  },
+  "whisper": {
+    "model": "large-v3-turbo",
+    "language": "en",
+    "files_per_run": 10,
+    "extra_args": ["--standard", "--compute_type", "float16"],
+    "auto_unload_lm": true,
+    "hf_endpoint": "",
+    "proxy": ""
+  },
+  "lm": {
+    "server_url": "http://127.0.0.1:1234",
+    "auto_load": true,
+    "force_reload": false,
+    "unload_other_llms": true,
+    "disable_vision_mmproj": false,
+    "load": {
+      "context_length": 8192,
+      "parallel": 1,
+      "gpu_offload": "auto",
+      "flash_attention": true,
+      "offload_kv_cache_to_gpu": true,
+      "kv_cache_quant_k": "q8_0",
+      "kv_cache_quant_v": "q8_0",
+      "cpu_threads": 12,
+      "eval_batch_size": 1024,
+      "num_cpu_expert_layers_ratio": null,
+      "ttl_seconds": 0,
+      "mtp_enabled": true,
+      "mtp_max_tokens": null,
+      "mtp_min_tokens": null,
+      "mtp_min_continue_probability": null
+    }
+  },
+  "qwen": {
+    "model_key": "huihui-qwen3.6-35b-a3b-claude-4.7-opus-abliterated-mtp",
+    "identifier": "huihui-qwen3.6-35b-a3b-claude-4.7-opus-abliterated-mtp",
+    "model_relative_path": "huihui-ai/Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated-MTP-GGUF/Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated-ggml-model-Q4_K.gguf",
+    "model_dir": "D:\\models\\huihui-ai\\Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated-MTP-GGUF",
+    "out_suffix": "",
+    "max_parallel": 0,
+    "batch_size": 25,
+    "context_size": 5,
+    "max_tokens": 4096,
+    "timeout_sec": 120,
+    "temperature": 0.3,
+    "top_p": 0.85,
+    "reasoning_effort": "none"
+  },
+  "glossary": {
+    "SpongeBob SquarePants": "海绵宝宝",
+    "SpongeBob": "海绵宝宝",
+    "Patrick Star": "派大星",
+    "Patrick": "派大星",
+    "Squidward Tentacles": "章鱼哥",
+    "Squidward": "章鱼哥",
+    "Mr. Krabs": "蟹老板",
+    "Eugene Krabs": "蟹老板",
+    "Sandy Cheeks": "珊迪",
+    "Sandy": "珊迪",
+    "Plankton": "痞老板",
+    "Karen": "凯伦",
+    "Gary": "小蜗",
+    "Mrs. Puff": "泡芙老师",
+    "Pearl": "珍珍",
+    "Larry the Lobster": "虾霸",
+    "Flying Dutchman": "飞天魔鬼",
+    "Mermaid Man": "海超人",
+    "Barnacle Boy": "大洋游侠",
+    "Krusty Krab": "蟹堡王",
+    "Chum Bucket": "海之霸",
+    "Krabby Patty": "蟹黄堡",
+    "Bikini Bottom": "比奇堡",
+    "Jellyfish Fields": "水母田",
+    "Goo Lagoon": "酷乐湖"
+  }
+}
