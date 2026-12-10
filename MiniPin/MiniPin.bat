@@ -1,4 +1,3 @@
-
 @echo off
 chcp 65001 >nul
 title MiniPin 一键编译运行
@@ -25,6 +24,14 @@ if not exist "%SRC%" (
 )
 
 if not exist "%DIR%" mkdir "%DIR%"
+
+tasklist /fi "imagename eq MiniPin.exe" 2>nul | find /i "MiniPin.exe" >nul
+if not errorlevel 1 (
+    echo.
+    echo [0/2] 检测到运行中的 MiniPin，正在关闭以进行热更新...
+    taskkill /f /im MiniPin.exe >nul 2>nul
+    timeout /t 1 /nobreak >nul
+)
 
 echo.
 echo [1/2] 正在编译...

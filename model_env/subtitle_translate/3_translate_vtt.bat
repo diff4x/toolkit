@@ -4,7 +4,7 @@ setlocal enabledelayedexpansion
 chcp 65001 >nul
 
 echo ==============================================================
-echo   [3/3] VTT 英中双语翻译引擎 (读取 config.json / 自动载入模型)
+echo   [3/3] VTT 英中双语翻译引擎 (Qwen4 单模 / 读取 config.json)
 echo ==============================================================
 echo.
 
@@ -27,6 +27,7 @@ if "%PWSH%"=="" (
 )
 
 set "SCRIPT_PATH=%~f0"
+set "ARG_1=%~1"
 "%PWSH%" -NoProfile -ExecutionPolicy Bypass -Command "$code = (Get-Content -LiteralPath $env:SCRIPT_PATH -Raw -Encoding UTF8) -replace '(?s).*<# ---PS--- #>'; & ([ScriptBlock]::Create($code))"
 
 echo.
@@ -46,6 +47,83 @@ function Resolve-ConfigPath {
     param([string]$pathValue, [string]$baseDir)
     if ([string]::IsNullOrWhiteSpace($pathValue)) { return "" }
     return [System.IO.Path]::GetFullPath($pathValue, $baseDir)
+}
+
+function Get-ModelFileStatus {
+    param($modelObj)
+    $dir = [string]$modelObj.model_dir
+    if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir)) {
+        return @{ Ready = $false; Label = "目录不存在"; Missing = @($dir) }
+    }
+    $leaf = Split-Path -Leaf ([string]$modelObj.model_relative_path)
+    if (-not [string]::IsNullOrWhiteSpace($leaf)) {
+        $mainFile = Join-Path $dir $leaf
+        if (-not (Test-Path -LiteralPath $mainFile)) {
+            return @{ Ready = $false; Label = "主GGUF缺失"; Missing = @($leaf) }
+        }
+        if ($leaf -match '^(.*)-(\d{5})-of-(\d{5})\.gguf$') {
+            $prefix  = $Matches[1]
+            $total   = [int]$Matches[3]
+            $missing = [System.Collections.Generic.List[string]]::new()
+            for ($n = 1; $n -le $total; $n++) {
+                $shardName = "{0}-{1:D5}-of-{2:D5}.gguf" -f $prefix, $n, $total
+                if (-not (Test-Path -LiteralPath (Join-Path $dir $shardName))) {
+                    $missing.Add($shardName)
+                }
+            }
+            if ($missing.Count -gt 0) {
+                return @{ Ready = $false; Label = "缺分片($($missing.Count)/$total)"; Missing = @($missing.ToArray()) }
+            }
+        }
+    }
+    return @{ Ready = $true; Label = "文件就绪"; Missing = @() }
+}
+
+function Resolve-LmsIndexedModel {
+    param([string]$lmsPath, $modelObj)
+
+    $result = @{
+        ModelKey     = [string]$modelObj.model_key
+        RelativePath = [string]$modelObj.model_relative_path
+        AutoMatched  = $false
+    }
+
+    if (-not (Test-Path -LiteralPath $lmsPath)) { return $result }
+    $lsRaw = (& $lmsPath ls --llm --json 2>$null) -join "`n"
+    if ([string]::IsNullOrWhiteSpace($lsRaw)) { return $result }
+
+    try { $items = @($lsRaw | ConvertFrom-Json) } catch { return $result }
+    if ($items.Count -eq 0) { return $result }
+
+    $hit = $items | Where-Object { $_.modelKey -eq $result.ModelKey } | Select-Object -First 1
+
+    if ($null -eq $hit -and -not [string]::IsNullOrWhiteSpace($result.RelativePath)) {
+        $normTarget = ($result.RelativePath -replace '\\', '/').TrimStart('/').ToLowerInvariant()
+        $hit = $items | Where-Object {
+            $_.path -and (($_.path -replace '\\', '/').TrimStart('/').ToLowerInvariant() -eq $normTarget)
+        } | Select-Object -First 1
+
+        if ($null -eq $hit) {
+            $leafStem  = ([System.IO.Path]::GetFileNameWithoutExtension($normTarget) -replace '-\d{5}-of-\d{5}$', '')
+            $parentDir = (Split-Path -Parent $normTarget) -replace '\\', '/'
+            $hit = $items | Where-Object {
+                $p = if ($_.path) { ($_.path -replace '\\', '/').ToLowerInvariant() } else { "" }
+                ($p -like "*$leafStem*") -or ($parentDir -and $p -like "*$parentDir*")
+            } | Select-Object -First 1
+        }
+    }
+
+    if ($null -ne $hit) {
+        $newKey  = if ($hit.modelKey) { [string]$hit.modelKey } else { $result.ModelKey }
+        $newPath = if ($hit.path)     { [string]$hit.path }     else { $result.RelativePath }
+        if ($newKey -ne $result.ModelKey -or $newPath -ne $result.RelativePath) {
+            $result.AutoMatched = $true
+        }
+        $result.ModelKey     = $newKey
+        $result.RelativePath = $newPath
+    }
+
+    return $result
 }
 
 # ==================== 1. 加载同级 config.json ====================
@@ -79,19 +157,22 @@ $LM_BASE_URL  = "$serverRoot/v1"
 
 $AUTO_LOAD    = if ($null -ne $cfg.lm.auto_load)    { [bool]$cfg.lm.auto_load }    else { $true }
 $FORCE_RELOAD = if ($null -ne $cfg.lm.force_reload) { [bool]$cfg.lm.force_reload } else { $false }
+if ([string]$env:ARG_1 -match '^(-f|--force-reload)$') { $FORCE_RELOAD = $true }
 
 $qwen             = $cfg.qwen
-$MODEL_KEY        = [string]$qwen.model_key
-$MODEL_IDENTIFIER = if (-not [string]::IsNullOrWhiteSpace($qwen.identifier)) { [string]$qwen.identifier } else { $MODEL_KEY }
-$OUT_SUFFIX       = [string]$qwen.out_suffix
-$CFG_PARALLEL     = [int]$qwen.max_parallel
-$BATCH_SIZE       = [int]$qwen.batch_size
-$CONTEXT_SIZE     = [int]$qwen.context_size
-$MAX_TOKENS       = [int]$qwen.max_tokens
-$TIMEOUT_SEC      = [int]$qwen.timeout_sec
+$OUT_SUFFIX       = if ($null -ne $qwen.out_suffix)       { [string]$qwen.out_suffix }       else { "" }
+$CFG_PARALLEL     = if ($null -ne $qwen.max_parallel)     { [int]$qwen.max_parallel }        else { 0 }
+$BATCH_SIZE       = if ($null -ne $qwen.batch_size)       { [int]$qwen.batch_size }          else { 25 }
+$CONTEXT_SIZE     = if ($null -ne $qwen.context_size)     { [int]$qwen.context_size }        else { 5 }
+$MAX_TOKENS       = if ($null -ne $qwen.max_tokens)       { [int]$qwen.max_tokens }          else { 4096 }
+$TIMEOUT_SEC      = if ($null -ne $qwen.timeout_sec)      { [int]$qwen.timeout_sec }         else { 180 }
 $TEMPERATURE      = if ($null -ne $qwen.temperature)      { [double]$qwen.temperature }      else { 0.3 }
 $TOP_P            = if ($null -ne $qwen.top_p)            { [double]$qwen.top_p }            else { 0.85 }
-$REASONING_EFFORT = if ($null -ne $qwen.reasoning_effort) { [string]$qwen.reasoning_effort } else { "" }
+$TOP_K            = $qwen.top_k
+$MIN_P            = $qwen.min_p
+$PRESENCE_PENALTY = $qwen.presence_penalty
+$REPEAT_PENALTY   = $qwen.repeat_penalty
+$REASONING_EFFORT = if ($null -ne $qwen.reasoning_effort) { [string]$qwen.reasoning_effort } else { "none" }
 
 # 组装术语表
 $glossaryLines = [System.Collections.Generic.List[string]]::new()
@@ -129,7 +210,7 @@ function Test-HasPendingCues {
     $raw = $raw -replace "`r`n", "`n" -replace "`r", "`n"
     foreach ($b in ($raw -split "`n`n+")) {
         if ([string]::IsNullOrWhiteSpace($b)) { continue }
-        $lines = $b.Trim() -split "`n"
+        $lines  = $b.Trim() -split "`n"
         $cueIdx = -1
         for ($i = 0; $i -lt $lines.Count; $i++) {
             if ($lines[$i] -match '-->') { $cueIdx = $i; break }
@@ -150,8 +231,6 @@ function Ensure-LmStudioReady {
     $lmCfg   = $configObj.lm
     $load    = $lmCfg.load
     $qwenCfg = $configObj.qwen
-    $mKey    = [string]$qwenCfg.model_key
-    $mId     = if (-not [string]::IsNullOrWhiteSpace($qwenCfg.identifier)) { [string]$qwenCfg.identifier } else { $mKey }
     $hasLms  = Test-Path -LiteralPath $lmsPath
 
     # 2.1 确保 LM Studio Server 在线
@@ -189,23 +268,34 @@ function Ensure-LmStudioReady {
             Write-Host "[错误] 未检测到可用模型。" -ForegroundColor Red
             return $null
         }
-        $picked = if (-not [string]::IsNullOrWhiteSpace($mId)) { $mId } else { ($models | Where-Object { $_.id -notmatch 'embed' } | Select-Object -First 1).id }
+        $fallbackId = if (-not [string]::IsNullOrWhiteSpace($qwenCfg.identifier)) { [string]$qwenCfg.identifier } else { [string]$qwenCfg.model_key }
+        $picked = if (-not [string]::IsNullOrWhiteSpace($fallbackId)) { $fallbackId } else { ($models | Where-Object { $_.id -notmatch 'embed' } | Select-Object -First 1).id }
         return [PSCustomObject]@{ ModelId = [string]$picked; ParallelSlots = 1; ContextLength = 0; FromLmsPs = $false }
     }
 
+    # 自动校准 LM Studio 真实索引 key 与相对路径（兼容双分片 GGUF）
+    $resolved = Resolve-LmsIndexedModel -lmsPath $lmsPath -modelObj $qwenCfg
+    $mKey     = $resolved.ModelKey
+    $mRelPath = $resolved.RelativePath
+    $mId      = if (-not [string]::IsNullOrWhiteSpace($qwenCfg.identifier)) { [string]$qwenCfg.identifier } else { $mKey }
+    if ($resolved.AutoMatched) {
+        Write-Host "[自动校准] 已匹配 LM Studio 索引 -> modelKey: $mKey" -ForegroundColor DarkCyan
+    }
+
     # 2.2 读取当前已加载 LLM
-    $psRaw = (& $lmsPath ps --json) -join "`n"
+    $psRaw      = (& $lmsPath ps --json) -join "`n"
     $loadedLlms = @()
     if (-not [string]::IsNullOrWhiteSpace($psRaw)) {
         try { $loadedLlms = @($psRaw | ConvertFrom-Json | Where-Object { $_.type -eq 'llm' }) } catch { $loadedLlms = @() }
     }
 
-    $existing = $loadedLlms | Where-Object { $_.identifier -eq $mId -or $_.modelKey -eq $mKey } | Select-Object -First 1
+    $existing = $loadedLlms | Where-Object {
+        $_.identifier -eq $mId -or $_.modelKey -eq $mKey -or $_.modelKey -eq [string]$qwenCfg.model_key
+    } | Select-Object -First 1
 
-    # 非自动加载模式：仅校验现成实例
     if (-not $autoLoad) {
         if ($loadedLlms.Count -eq 0) {
-            Write-Host "[安全拦截] 当前 LM Studio 内存中没有已加载的 LLM 模型！请将 config.json 的 lm.auto_load 设为 true 或手动加载。" -ForegroundColor Red
+            Write-Host "[安全拦截] 当前 LM Studio 内存中没有已加载的 LLM 模型！请将 lm.auto_load 设为 true 或手动加载。" -ForegroundColor Red
             return $null
         }
         $target = if ($null -ne $existing) { $existing } elseif ([string]::IsNullOrWhiteSpace($mKey)) { $loadedLlms[0] } else { $null }
@@ -221,12 +311,12 @@ function Ensure-LmStudioReady {
         }
     }
 
-    # 自动加载模式：若目标模型已就绪且核心参数完全对齐且未要求强制重载，则直接复用省去 15s
+    # 已就绪且参数一致则直接复用
     if ($null -ne $existing -and -not $forceReload) {
         $ctxMatch = ([int]$existing.contextLength -eq [int]$load.context_length)
         $parMatch = ([int]$existing.parallel -eq [int]$load.parallel)
         if ($ctxMatch -and $parMatch) {
-            Write-Host "[模型复用] 目标模型已加载且参数匹配 (ctx=$($existing.contextLength), parallel=$($existing.parallel))，跳过重载。" -ForegroundColor Green
+            Write-Host "[模型复用] Qwen4 已加载且参数匹配 (ctx=$($existing.contextLength), parallel=$($existing.parallel))，跳过重载。" -ForegroundColor Green
             return [PSCustomObject]@{
                 ModelId       = if ($existing.identifier) { [string]$existing.identifier } else { [string]$existing.modelKey }
                 ParallelSlots = [int]$existing.parallel
@@ -237,14 +327,22 @@ function Ensure-LmStudioReady {
         Write-Host "[参数变更] 已载实例 (ctx=$($existing.contextLength), parallel=$($existing.parallel)) 与 config.json 不一致，将按最高优先权重载..." -ForegroundColor Yellow
     }
 
+    # 校验双分片完整性
+    $fileSt = Get-ModelFileStatus -modelObj $qwenCfg
+    if (-not $fileSt.Ready) {
+        Write-Host "[错误] 本地模型文件不完整 ($($fileSt.Label))，请检查目录: $($qwenCfg.model_dir)" -ForegroundColor Red
+        foreach ($ms in $fileSt.Missing) { Write-Host "  缺失: $ms" -ForegroundColor Yellow }
+        return $null
+    }
+
     if ([string]::IsNullOrWhiteSpace($mKey)) {
         Write-Host "[错误] 开启了 lm.auto_load，但 config.json 中 qwen.model_key 为空！" -ForegroundColor Red
         return $null
     }
 
-    # 2.3 全量覆写底层模型默认配置 JSON
-    if (-not [string]::IsNullOrWhiteSpace($qwenCfg.model_relative_path)) {
-        $relWinPath   = ($qwenCfg.model_relative_path -replace '/', '\').TrimStart('\')
+    # 2.3 覆写底层模型默认加载配置（保留已有 operation 预设不覆盖）
+    if (-not [string]::IsNullOrWhiteSpace($mRelPath)) {
+        $relWinPath   = ($mRelPath -replace '/', '\').TrimStart('\')
         $cfgRoot      = Join-Path $env:USERPROFILE ".lmstudio\.internal\user-concrete-model-default-config"
         $targetCfg    = Join-Path $cfgRoot "$relWinPath.json"
         $targetCfgDir = Split-Path -Parent $targetCfg
@@ -252,9 +350,19 @@ function Ensure-LmStudioReady {
         if (-not (Test-Path -LiteralPath $targetCfgDir)) {
             [void][System.IO.Directory]::CreateDirectory($targetCfgDir)
         }
-        $bakPath = "$targetCfg.bak"
-        if ((Test-Path -LiteralPath $targetCfg) -and -not (Test-Path -LiteralPath $bakPath)) {
-            Copy-Item -LiteralPath $targetCfg -Destination $bakPath -Force
+
+        $existingOpFields = @()
+        if (Test-Path -LiteralPath $targetCfg) {
+            $bakPath = "$targetCfg.bak"
+            if (-not (Test-Path -LiteralPath $bakPath)) {
+                Copy-Item -LiteralPath $targetCfg -Destination $bakPath -Force
+            }
+            try {
+                $oldCfg = [System.IO.File]::ReadAllText($targetCfg, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($oldCfg.operation -and $oldCfg.operation.fields) {
+                    $existingOpFields = @($oldCfg.operation.fields)
+                }
+            } catch {}
         }
 
         $fields = [System.Collections.Generic.List[object]]::new()
@@ -301,25 +409,25 @@ function Ensure-LmStudioReady {
 
         $defaultCfgObj = [ordered]@{
             preset    = ""
-            operation = [ordered]@{ fields = @() }
+            operation = [ordered]@{ fields = $existingOpFields }
             load      = [ordered]@{ fields = @($fields.ToArray()) }
         }
         [System.IO.File]::WriteAllText($targetCfg, ($defaultCfgObj | ConvertTo-Json -Depth 10 -EscapeHandling Default), $utf8NoBom)
-        Write-Host "[LM 加载] 已全量覆写底层模型默认配置" -ForegroundColor DarkCyan
+        Write-Host "[LM 加载] 已更新底层默认加载配置" -ForegroundColor DarkCyan
     }
 
     # 2.4 可选屏蔽/恢复视觉权重 (mmproj)
     $mmprojDisabledByUs = @()
     if (-not [string]::IsNullOrWhiteSpace($qwenCfg.model_dir) -and (Test-Path -LiteralPath $qwenCfg.model_dir)) {
         if ([bool]$lmCfg.disable_vision_mmproj) {
-            foreach ($mf in @(Get-ChildItem -LiteralPath $qwenCfg.model_dir -Filter "*mmproj*.gguf" -File)) {
+            foreach ($mf in @(Get-ChildItem -LiteralPath $qwenCfg.model_dir -Filter "*mmproj*.gguf" -File -ErrorAction SilentlyContinue)) {
                 $dst = "$($mf.FullName).disabled"
                 Move-Item -LiteralPath $mf.FullName -Destination $dst -Force
                 $mmprojDisabledByUs += @{ Src = $mf.FullName; Dst = $dst }
                 Write-Host "[LM 加载] 已临时屏蔽视觉权重: $($mf.Name) -> .disabled" -ForegroundColor Yellow
             }
         } else {
-            foreach ($df in @(Get-ChildItem -LiteralPath $qwenCfg.model_dir -Filter "*mmproj*.gguf.disabled" -File)) {
+            foreach ($df in @(Get-ChildItem -LiteralPath $qwenCfg.model_dir -Filter "*mmproj*.gguf.disabled" -File -ErrorAction SilentlyContinue)) {
                 $orig = $df.FullName -replace '\.disabled$', ''
                 Move-Item -LiteralPath $df.FullName -Destination $orig -Force
                 Write-Host "[LM 加载] 已恢复视觉权重: $(Split-Path -Leaf $orig)" -ForegroundColor DarkCyan
@@ -369,7 +477,6 @@ function Ensure-LmStudioReady {
     & $lmsPath @cliArgs
     $exitCode = $LASTEXITCODE
 
-    # 屏蔽 mmproj 触发缓存报错时自动恢复并兜底重试一次
     if ($exitCode -ne 0 -and $mmprojDisabledByUs.Count -gt 0) {
         Write-Host "[自动回滚] 屏蔽 mmproj 触发 LM Studio 索引缓存报错，恢复视觉文件并兜底重试..." -ForegroundColor Yellow
         foreach ($m in $mmprojDisabledByUs) {
@@ -385,7 +492,10 @@ function Ensure-LmStudioReady {
     }
 
     $afterRaw  = (& $lmsPath ps --json) -join "`n"
-    $afterList = @($afterRaw | ConvertFrom-Json)
+    $afterList = @()
+    if (-not [string]::IsNullOrWhiteSpace($afterRaw)) {
+        try { $afterList = @($afterRaw | ConvertFrom-Json) } catch { $afterList = @() }
+    }
     $loadedNow = $afterList | Where-Object { $_.identifier -eq $mId -or $_.modelKey -eq $mKey } | Select-Object -First 1
     if ($null -eq $loadedNow) {
         Write-Host "[错误] 加载完成但未在 lms ps 中检测到目标实例。" -ForegroundColor Red
@@ -416,7 +526,6 @@ if (-not (Test-Path -LiteralPath $outDirAbs)) {
     [void][System.IO.Directory]::CreateDirectory($outDirAbs)
 }
 
-# 先扫描是否存在待翻译文件，全部已翻完时直接退出，免去无意义加载模型
 $allFiles = @(Get-ChildItem -LiteralPath $srcDirAbs -Filter "*.vtt" -File | Where-Object {
     if ([string]::IsNullOrWhiteSpace($OUT_SUFFIX)) { $true }
     else { -not $_.BaseName.EndsWith($OUT_SUFFIX, [System.StringComparison]::OrdinalIgnoreCase) }
@@ -452,7 +561,6 @@ if ($pendingTasks.Count -eq 0) {
     return
 }
 
-# 确保模型按最高优先权加载就绪
 $lmInst = Ensure-LmStudioReady -configObj $cfg -lmsPath $lmsExe -srvRoot $serverRoot -autoLoad $AUTO_LOAD -forceReload $FORCE_RELOAD
 if ($null -eq $lmInst) { return }
 
@@ -470,8 +578,16 @@ if ($CFG_PARALLEL -le 0) {
     $parallelNote = "按 config 设定"
 }
 
+$sampleDesc = "temp=$TEMPERATURE, top_p=$TOP_P"
+if ($null -ne $TOP_K)            { $sampleDesc += ", top_k=$TOP_K" }
+if ($null -ne $MIN_P)            { $sampleDesc += ", min_p=$MIN_P" }
+if ($null -ne $PRESENCE_PENALTY) { $sampleDesc += ", pres=$PRESENCE_PENALTY" }
+if ($null -ne $REPEAT_PENALTY)   { $sampleDesc += ", rep=$REPEAT_PENALTY" }
+if (-not [string]::IsNullOrWhiteSpace($REASONING_EFFORT)) { $sampleDesc += ", reasoning=$REASONING_EFFORT" }
+
 Write-Host "[实载模型] $activeModel" -ForegroundColor Green
 Write-Host "[实例状态] 上下文: $($lmInst.ContextLength) | 实载槽位: $slots | 执行并行度: $MAX_PARALLEL ($parallelNote)" -ForegroundColor Green
+Write-Host "[推理参数] batch=$BATCH_SIZE | ctx_lines=$CONTEXT_SIZE | timeout=${TIMEOUT_SEC}s | $sampleDesc" -ForegroundColor DarkCyan
 Write-Host "[源目录]   $srcDirAbs (只读)" -ForegroundColor Green
 Write-Host "[输出目录] $outDirAbs" -ForegroundColor Green
 Write-Host ""
@@ -492,6 +608,10 @@ $pendingTasks | ForEach-Object -ThrottleLimit $MAX_PARALLEL -Parallel {
     $timeoutSec      = $using:TIMEOUT_SEC
     $temperature     = $using:TEMPERATURE
     $topP            = $using:TOP_P
+    $topK            = $using:TOP_K
+    $minP            = $using:MIN_P
+    $presencePenalty = $using:PRESENCE_PENALTY
+    $repeatPenalty   = $using:REPEAT_PENALTY
     $reasoningEffort = $using:REASONING_EFFORT
     $systemPrompt    = $using:SYSTEM_PROMPT
     $logLock         = $using:logLock
@@ -555,6 +675,10 @@ $pendingTasks | ForEach-Object -ThrottleLimit $MAX_PARALLEL -Parallel {
                 @{ role = "user";   content = $userPrompt }
             )
         }
+        if ($null -ne $topK)            { $payload["top_k"]            = [int]$topK }
+        if ($null -ne $minP)            { $payload["min_p"]            = [double]$minP }
+        if ($null -ne $presencePenalty) { $payload["presence_penalty"] = [double]$presencePenalty }
+        if ($null -ne $repeatPenalty)   { $payload["repeat_penalty"]   = [double]$repeatPenalty }
         if (-not [string]::IsNullOrWhiteSpace($reasoningEffort)) {
             $payload["reasoning_effort"] = $reasoningEffort
         }
@@ -604,7 +728,6 @@ $pendingTasks | ForEach-Object -ThrottleLimit $MAX_PARALLEL -Parallel {
                         }
                     }
                 } catch {
-                    # 容错兜底：译文混入未转义英文双引号时按行安全提取键值对
                     $normJson = $jsonStr -replace "`r`n", "`n" -replace "`r", "`n"
                     foreach ($m in [regex]::Matches($normJson, '(?m)^\s*"(\d+)"\s*:\s*"(.*)"\s*,?\s*$')) {
                         $k = $m.Groups[1].Value
@@ -651,7 +774,7 @@ $pendingTasks | ForEach-Object -ThrottleLimit $MAX_PARALLEL -Parallel {
     $contextBuffer = [System.Collections.Generic.List[string]]::new()
 
     for ($idx = 0; $idx -lt $blocks.Count; $idx++) {
-        $lines = $blocks[$idx] -split "`n"
+        $lines    = $blocks[$idx] -split "`n"
         $cueIndex = -1
         for ($i = 0; $i -lt $lines.Count; $i++) {
             if ($lines[$i] -match '-->') { $cueIndex = $i; break }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -26,6 +27,12 @@ namespace MiniView
         // 缩放倍率上下限与单步滚轮倍率
         public const double MaxScale = 16.0;
         public const double ZoomStepFactor = 1.15;
+
+        // GIF 全帧内存缓存上限（超过则自动回退为流式逐帧解码，避免超大动图暴涨内存）
+        public const long MaxGifCacheBytes = 64L * 1024 * 1024;
+
+        // 后台预读原始字节流上限（仅针对 GIF 预读原始文件字节）
+        public const long MaxPrefetchGifBytes = 24L * 1024 * 1024;
 
         // 透明图（PNG/WebP/GIF）底色
         public static readonly Color TransparentBackdrop = Color.FromRgb(26, 26, 26);
@@ -337,6 +344,274 @@ namespace MiniView
         }
     }
 
+    // 邻近图片后台预读缓存（静态图冻结为跨线程只读 BitmapSource；动图缓存原始字节流）
+    class PrefetchedImage
+    {
+        public string FilePath;
+        public string IccPath;
+        public long FileLength;
+        public long LastWriteUtcTicks;
+        public bool IsAnimatedGif;
+        public BitmapSource StaticBitmap;
+        public byte[] RawGifBytes;
+        public bool Failed;
+        public string ErrorMessage;
+    }
+
+    class ImagePrefetchCache : IDisposable
+    {
+        private readonly object sync = new object();
+        private readonly Dictionary<string, PrefetchedImage> cache = new Dictionary<string, PrefetchedImage>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<string> pendingPaths = new List<string>();
+        private HashSet<string> keepPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private string activeIccPath = string.Empty;
+        private int generation = 0;
+        private bool workerRunning = false;
+        private bool disposed = false;
+
+        private static string NormalizeIcc(string icc)
+        {
+            return icc ?? string.Empty;
+        }
+
+        public void Clear()
+        {
+            lock (sync)
+            {
+                generation++;
+                cache.Clear();
+                pendingPaths.Clear();
+                keepPaths.Clear();
+            }
+        }
+
+        public bool TryGet(string filePath, string iccPath, out PrefetchedImage item)
+        {
+            item = null;
+            if (string.IsNullOrEmpty(filePath)) return false;
+
+            FileInfo fi;
+            try
+            {
+                fi = new FileInfo(filePath);
+                if (!fi.Exists) return false;
+            }
+            catch
+            {
+                return false;
+            }
+
+            string normIcc = NormalizeIcc(iccPath);
+            lock (sync)
+            {
+                PrefetchedImage found;
+                if (!cache.TryGetValue(filePath, out found)) return false;
+
+                if (string.Equals(found.IccPath, normIcc, StringComparison.OrdinalIgnoreCase) &&
+                    found.FileLength == fi.Length &&
+                    found.LastWriteUtcTicks == fi.LastWriteTimeUtc.Ticks)
+                {
+                    item = found;
+                    return true;
+                }
+
+                cache.Remove(filePath);
+                return false;
+            }
+        }
+
+        public void PutStatic(string filePath, string iccPath, BitmapSource frozenBmp)
+        {
+            if (string.IsNullOrEmpty(filePath) || frozenBmp == null) return;
+            try
+            {
+                FileInfo fi = new FileInfo(filePath);
+                if (!fi.Exists) return;
+
+                PrefetchedImage entry = new PrefetchedImage();
+                entry.FilePath = filePath;
+                entry.IccPath = NormalizeIcc(iccPath);
+                entry.FileLength = fi.Length;
+                entry.LastWriteUtcTicks = fi.LastWriteTimeUtc.Ticks;
+                entry.IsAnimatedGif = false;
+                entry.StaticBitmap = frozenBmp;
+
+                lock (sync)
+                {
+                    if (disposed) return;
+                    if (!string.Equals(activeIccPath, entry.IccPath, StringComparison.OrdinalIgnoreCase)) return;
+                    cache[filePath] = entry;
+                }
+            }
+            catch { }
+        }
+
+        public void UpdateTargets(string currentPath, string nextPath, string prevPath, string iccPath)
+        {
+            string normIcc = NormalizeIcc(iccPath);
+
+            lock (sync)
+            {
+                if (disposed) return;
+
+                bool iccChanged = !string.Equals(activeIccPath, normIcc, StringComparison.OrdinalIgnoreCase);
+                activeIccPath = normIcc;
+                generation++;
+
+                HashSet<string> nextKeep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (!string.IsNullOrEmpty(currentPath)) nextKeep.Add(currentPath);
+                if (!string.IsNullOrEmpty(nextPath)) nextKeep.Add(nextPath);
+                if (!string.IsNullOrEmpty(prevPath)) nextKeep.Add(prevPath);
+                keepPaths = nextKeep;
+
+                if (iccChanged)
+                {
+                    cache.Clear();
+                }
+                else
+                {
+                    List<string> toRemove = new List<string>();
+                    foreach (string key in cache.Keys)
+                    {
+                        if (!keepPaths.Contains(key)) toRemove.Add(key);
+                    }
+                    for (int i = 0; i < toRemove.Count; i++)
+                    {
+                        cache.Remove(toRemove[i]);
+                    }
+                }
+
+                pendingPaths.Clear();
+                if (!string.IsNullOrEmpty(nextPath) &&
+                    !string.Equals(nextPath, currentPath, StringComparison.OrdinalIgnoreCase) &&
+                    !cache.ContainsKey(nextPath))
+                {
+                    pendingPaths.Add(nextPath);
+                }
+                if (!string.IsNullOrEmpty(prevPath) &&
+                    !string.Equals(prevPath, currentPath, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(prevPath, nextPath, StringComparison.OrdinalIgnoreCase) &&
+                    !cache.ContainsKey(prevPath))
+                {
+                    pendingPaths.Add(prevPath);
+                }
+
+                if (pendingPaths.Count > 0 && !workerRunning)
+                {
+                    workerRunning = true;
+                    ThreadPool.QueueUserWorkItem(WorkerLoop);
+                }
+            }
+        }
+
+        private void WorkerLoop(object state)
+        {
+            while (true)
+            {
+                string path;
+                string icc;
+                int gen;
+
+                lock (sync)
+                {
+                    if (disposed || pendingPaths.Count == 0)
+                    {
+                        workerRunning = false;
+                        return;
+                    }
+                    path = pendingPaths[0];
+                    pendingPaths.RemoveAt(0);
+                    icc = activeIccPath;
+                    gen = generation;
+
+                    if (cache.ContainsKey(path))
+                        continue;
+                }
+
+                PrefetchedImage result = DecodeForCache(path, icc);
+                if (result == null) continue;
+
+                lock (sync)
+                {
+                    if (disposed)
+                    {
+                        workerRunning = false;
+                        return;
+                    }
+                    if (gen == generation && keepPaths.Contains(path))
+                    {
+                        cache[path] = result;
+                    }
+                }
+            }
+        }
+
+        private static PrefetchedImage DecodeForCache(string filePath, string iccPath)
+        {
+            PrefetchedImage item = new PrefetchedImage();
+            item.FilePath = filePath;
+            item.IccPath = iccPath;
+
+            try
+            {
+                FileInfo fi = new FileInfo(filePath);
+                if (!fi.Exists) return null;
+                item.FileLength = fi.Length;
+                item.LastWriteUtcTicks = fi.LastWriteTimeUtc.Ticks;
+
+                byte[] bytes = File.ReadAllBytes(filePath);
+                using (MemoryStream ms = new MemoryStream(bytes))
+                {
+                    BitmapDecoder decoder = BitmapDecoder.Create(
+                        ms,
+                        BitmapCreateOptions.PreservePixelFormat,
+                        BitmapCacheOption.OnLoad);
+
+                    if (decoder.Frames == null || decoder.Frames.Count == 0)
+                    {
+                        item.Failed = true;
+                        item.ErrorMessage = "图片不含有效帧";
+                        return item;
+                    }
+
+                    string ext = Path.GetExtension(filePath);
+                    if (string.Equals(ext, ".gif", StringComparison.OrdinalIgnoreCase) && decoder.Frames.Count > 1)
+                    {
+                        item.IsAnimatedGif = true;
+                        if (bytes.LongLength <= Config.MaxPrefetchGifBytes)
+                        {
+                            item.RawGifBytes = bytes;
+                        }
+                        return item;
+                    }
+
+                    item.IsAnimatedGif = false;
+                    item.StaticBitmap = ImageLoader.LoadStaticFrame(decoder.Frames[0], iccPath);
+                    return item;
+                }
+            }
+            catch (Exception ex)
+            {
+                item.Failed = true;
+                item.ErrorMessage = ex.Message;
+                return item;
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (sync)
+            {
+                disposed = true;
+                generation++;
+                cache.Clear();
+                pendingPaths.Clear();
+                keepPaths.Clear();
+            }
+        }
+    }
+
+    // 带首轮帧缓存（内存上限保护）的 GIF 播放会话，循环播放零重复色彩转换与解码开销
     class GifAnimationSession : IDisposable
     {
         private class FrameMeta
@@ -349,15 +624,20 @@ namespace MiniView
             public int Disposal;
         }
 
-        private readonly MemoryStream stream;
-        private readonly BitmapDecoder decoder;
+        private MemoryStream stream;
+        private BitmapDecoder decoder;
         private readonly string monitorIccPath;
         private readonly List<FrameMeta> metas = new List<FrameMeta>();
         private readonly DispatcherTimer timer;
         private readonly int canvasW;
         private readonly int canvasH;
-        private readonly byte[] canvasBuf;
+        private readonly bool useFrameCache;
+        private byte[][] cachedFrames;
+        private int cachedCount = 0;
+
+        private byte[] canvasBuf;
         private byte[] backupBuf;
+        private byte[] frameScratchBuf;
         private int currentIndex = -1;
         private bool disposed = false;
 
@@ -424,6 +704,13 @@ namespace MiniView
                 metas.Add(fm);
             }
 
+            long estimatedBytes = (long)canvasW * canvasH * 4L * metas.Count;
+            useFrameCache = (metas.Count > 1 && estimatedBytes > 0 && estimatedBytes <= Config.MaxGifCacheBytes);
+            if (useFrameCache)
+            {
+                cachedFrames = new byte[metas.Count][];
+            }
+
             timer = new DispatcherTimer(DispatcherPriority.Render);
             timer.Tick += OnTick;
             StepFrame();
@@ -439,6 +726,21 @@ namespace MiniView
         private void StepFrame()
         {
             if (metas.Count == 0) return;
+
+            // 全部帧已完成首轮合成缓存时，直接回放缓存字节，零解码/色彩转换开销
+            if (useFrameCache && cachedCount >= metas.Count)
+            {
+                currentIndex++;
+                if (currentIndex >= metas.Count) currentIndex = 0;
+
+                byte[] cached = cachedFrames[currentIndex];
+                if (cached != null)
+                {
+                    TargetBitmap.WritePixels(new Int32Rect(0, 0, canvasW, canvasH), cached, canvasW * 4, 0);
+                    timer.Interval = TimeSpan.FromMilliseconds(metas[currentIndex].DelayMs);
+                    return;
+                }
+            }
 
             if (currentIndex >= 0)
             {
@@ -480,8 +782,12 @@ namespace MiniView
             int fw = bgra.PixelWidth;
             int fh = bgra.PixelHeight;
             int stride = fw * 4;
-            byte[] fBuf = new byte[stride * fh];
-            bgra.CopyPixels(fBuf, stride, 0);
+            int needed = stride * fh;
+            if (frameScratchBuf == null || frameScratchBuf.Length < needed)
+            {
+                frameScratchBuf = new byte[needed];
+            }
+            bgra.CopyPixels(frameScratchBuf, stride, 0);
 
             int maxY = Math.Min(fh, canvasH - cur.Top);
             int maxX = Math.Min(fw, canvasW - cur.Left);
@@ -495,19 +801,41 @@ namespace MiniView
                 for (int x = startX; x < maxX; x++)
                 {
                     int si = srcRow + x * 4;
-                    if (fBuf[si + 3] != 0)
+                    if (frameScratchBuf[si + 3] != 0)
                     {
                         int di = dstRow + (cur.Left + x) * 4;
-                        canvasBuf[di] = fBuf[si];
-                        canvasBuf[di + 1] = fBuf[si + 1];
-                        canvasBuf[di + 2] = fBuf[si + 2];
-                        canvasBuf[di + 3] = fBuf[si + 3];
+                        canvasBuf[di] = frameScratchBuf[si];
+                        canvasBuf[di + 1] = frameScratchBuf[si + 1];
+                        canvasBuf[di + 2] = frameScratchBuf[si + 2];
+                        canvasBuf[di + 3] = frameScratchBuf[si + 3];
                     }
                 }
             }
 
             TargetBitmap.WritePixels(new Int32Rect(0, 0, canvasW, canvasH), canvasBuf, canvasW * 4, 0);
             timer.Interval = TimeSpan.FromMilliseconds(cur.DelayMs);
+
+            if (useFrameCache && cachedFrames[currentIndex] == null)
+            {
+                byte[] snapshot = new byte[canvasBuf.Length];
+                Buffer.BlockCopy(canvasBuf, 0, snapshot, 0, canvasBuf.Length);
+                cachedFrames[currentIndex] = snapshot;
+                cachedCount++;
+
+                // 所有帧均已缓存后释放原始解码器与中间工作缓冲
+                if (cachedCount >= metas.Count)
+                {
+                    decoder = null;
+                    if (stream != null)
+                    {
+                        stream.Dispose();
+                        stream = null;
+                    }
+                    canvasBuf = null;
+                    backupBuf = null;
+                    frameScratchBuf = null;
+                }
+            }
         }
 
         private void ClearRect(int left, int top, int width, int height)
@@ -530,19 +858,35 @@ namespace MiniView
             if (disposed) return;
             disposed = true;
             timer.Stop();
-            stream.Dispose();
+            if (stream != null)
+            {
+                stream.Dispose();
+                stream = null;
+            }
+            decoder = null;
+            cachedFrames = null;
+            canvasBuf = null;
+            backupBuf = null;
+            frameScratchBuf = null;
         }
     }
 
     class ViewerWindow : Window
     {
+        private readonly Grid rootGrid;
         private readonly Canvas rootCanvas;
         private readonly Image imageControl;
+        private readonly Border noticeBorder;
+        private readonly TextBlock noticeText;
+        private readonly DispatcherTimer noticeTimer;
+        private readonly ImagePrefetchCache prefetchCache;
         private readonly string initialFilePath;
 
         private IntPtr hwnd = IntPtr.Zero;
         private List<string> folderFiles = new List<string>();
         private int currentFileIndex = -1;
+        private string currentFilePath = null;
+        private string currentIccPath = null;
         private GifAnimationSession gifSession;
 
         private int imgW = 1;
@@ -567,6 +911,7 @@ namespace MiniView
         public ViewerWindow(string filePath)
         {
             initialFilePath = filePath;
+            prefetchCache = new ImagePrefetchCache();
 
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
@@ -582,16 +927,48 @@ namespace MiniView
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
 
+            rootGrid = new Grid();
+            rootGrid.Background = new SolidColorBrush(Config.TransparentBackdrop);
+
             rootCanvas = new Canvas();
             rootCanvas.ClipToBounds = true;
-            rootCanvas.Background = new SolidColorBrush(Config.TransparentBackdrop);
+            rootCanvas.Background = Brushes.Transparent;
 
             imageControl = new Image();
             imageControl.Stretch = Stretch.Fill;
             RenderOptions.SetBitmapScalingMode(imageControl, BitmapScalingMode.HighQuality);
-
             rootCanvas.Children.Add(imageControl);
-            Content = rootCanvas;
+
+            noticeText = new TextBlock();
+            noticeText.Foreground = new SolidColorBrush(Color.FromRgb(238, 238, 238));
+            noticeText.FontFamily = new FontFamily("Microsoft YaHei UI");
+            noticeText.FontSize = 12;
+            noticeText.TextTrimming = TextTrimming.CharacterEllipsis;
+
+            noticeBorder = new Border();
+            noticeBorder.Background = new SolidColorBrush(Color.FromArgb(205, 24, 24, 24));
+            noticeBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(140, 110, 110, 110));
+            noticeBorder.BorderThickness = new Thickness(1);
+            noticeBorder.CornerRadius = new CornerRadius(3);
+            noticeBorder.Padding = new Thickness(10, 5, 10, 5);
+            noticeBorder.Margin = new Thickness(10, 0, 10, 12);
+            noticeBorder.HorizontalAlignment = HorizontalAlignment.Center;
+            noticeBorder.VerticalAlignment = VerticalAlignment.Bottom;
+            noticeBorder.IsHitTestVisible = false;
+            noticeBorder.Visibility = Visibility.Collapsed;
+            noticeBorder.Child = noticeText;
+
+            rootGrid.Children.Add(rootCanvas);
+            rootGrid.Children.Add(noticeBorder);
+            Content = rootGrid;
+
+            noticeTimer = new DispatcherTimer();
+            noticeTimer.Interval = TimeSpan.FromMilliseconds(1800);
+            noticeTimer.Tick += delegate
+            {
+                noticeTimer.Stop();
+                noticeBorder.Visibility = Visibility.Collapsed;
+            };
 
             SourceInitialized += OnSourceInitialized;
             Loaded += OnLoaded;
@@ -606,6 +983,14 @@ namespace MiniView
 
             PreviewDragOver += OnPreviewDragOver;
             Drop += OnDrop;
+        }
+
+        private void ShowNotice(string text)
+        {
+            noticeText.Text = text;
+            noticeBorder.Visibility = Visibility.Visible;
+            noticeTimer.Stop();
+            noticeTimer.Start();
         }
 
         private void OnSourceInitialized(object sender, EventArgs e)
@@ -631,15 +1016,28 @@ namespace MiniView
 
         private void OnWindowClosed(object sender, EventArgs e)
         {
+            noticeTimer.Stop();
+            prefetchCache.Dispose();
             StopGif();
         }
 
         private IntPtr WndProc(IntPtr h, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
             const int WM_DPICHANGED = 0x02E0;
+            const int WM_EXITSIZEMOVE = 0x0232;
+            const int WM_DISPLAYCHANGE = 0x007E;
+
             if (msg == WM_DPICHANGED)
             {
-                Dispatcher.BeginInvoke(new Action(UpdateVisualTransform));
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    UpdateVisualTransform();
+                    if (!isDragging) CheckAndUpdateMonitorIcc();
+                }));
+            }
+            else if (msg == WM_EXITSIZEMOVE || msg == WM_DISPLAYCHANGE)
+            {
+                Dispatcher.BeginInvoke(new Action(CheckAndUpdateMonitorIcc));
             }
             return IntPtr.Zero;
         }
@@ -673,8 +1071,8 @@ namespace MiniView
             string fullPath = Path.GetFullPath(filePath);
             string dir = Path.GetDirectoryName(fullPath);
 
-            folderFiles.Clear();
-            currentFileIndex = -1;
+            List<string> newFiles = new List<string>();
+            int newIndex = -1;
 
             if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
             {
@@ -686,39 +1084,116 @@ namespace MiniView
                         string ext = Path.GetExtension(all[i]);
                         if (Config.SupportedExtensions.Contains(ext))
                         {
-                            folderFiles.Add(all[i]);
+                            newFiles.Add(all[i]);
                         }
                     }
-                    folderFiles.Sort(new NaturalPathComparer());
+                    newFiles.Sort(new NaturalPathComparer());
                 }
                 catch { }
             }
 
-            for (int i = 0; i < folderFiles.Count; i++)
+            for (int i = 0; i < newFiles.Count; i++)
             {
-                if (string.Equals(folderFiles[i], fullPath, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(newFiles[i], fullPath, StringComparison.OrdinalIgnoreCase))
                 {
-                    currentFileIndex = i;
+                    newIndex = i;
                     break;
                 }
             }
 
-            if (currentFileIndex < 0)
+            if (newIndex < 0)
             {
-                folderFiles.Insert(0, fullPath);
-                currentFileIndex = 0;
+                newFiles.Insert(0, fullPath);
+                newIndex = 0;
             }
 
-            LoadImageAt(fullPath, useCursorMonitor);
+            bool hasActiveImage = (imageControl.Source != null);
+            string err;
+            if (LoadImageAt(fullPath, useCursorMonitor, true, hasActiveImage, out err))
+            {
+                folderFiles = newFiles;
+                currentFileIndex = newIndex;
+                SchedulePrefetch();
+            }
+            else if (hasActiveImage)
+            {
+                ShowNotice("无法打开图片: " + Path.GetFileName(fullPath));
+            }
+            else
+            {
+                MessageBox.Show("无法打开图片：" + Path.GetFileName(fullPath) + "\r\n" + err,
+                    "MiniView", MessageBoxButton.OK, MessageBoxImage.Warning);
+                Close();
+            }
         }
 
-        private bool LoadImageAt(string filePath, bool useCursorMonitor)
+        private bool LoadImageAt(string filePath, bool useCursorMonitor, bool resetViewport, bool silentFail, out string errorMsg)
         {
-            StopGif();
+            errorMsg = null;
+            string iccPath = NativeMethods.GetMonitorIccProfile(useCursorMonitor ? IntPtr.Zero : hwnd);
+
+            PrefetchedImage cached;
+            if (prefetchCache.TryGet(filePath, iccPath, out cached))
+            {
+                if (cached.Failed)
+                {
+                    errorMsg = cached.ErrorMessage;
+                    return false;
+                }
+
+                if (!cached.IsAnimatedGif && cached.StaticBitmap != null)
+                {
+                    StopGif();
+                    imageControl.Source = cached.StaticBitmap;
+                    imgW = Math.Max(1, cached.StaticBitmap.PixelWidth);
+                    imgH = Math.Max(1, cached.StaticBitmap.PixelHeight);
+                    currentFilePath = filePath;
+                    currentIccPath = iccPath;
+                    Title = Path.GetFileName(filePath);
+                    if (resetViewport) ResetView(useCursorMonitor);
+                    else UpdateVisualTransform();
+                    return true;
+                }
+
+                if (cached.IsAnimatedGif && cached.RawGifBytes != null)
+                {
+                    if (TryDecodeAndApplyFromBytes(filePath, cached.RawGifBytes, iccPath, useCursorMonitor, resetViewport, out errorMsg))
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+            }
+
             try
             {
                 byte[] bytes = File.ReadAllBytes(filePath);
-                MemoryStream ms = new MemoryStream(bytes);
+                return TryDecodeAndApplyFromBytes(filePath, bytes, iccPath, useCursorMonitor, resetViewport, out errorMsg);
+            }
+            catch (Exception ex)
+            {
+                errorMsg = ex.Message;
+                if (!silentFail)
+                {
+                    ShowNotice("无法打开图片: " + Path.GetFileName(filePath));
+                }
+                return false;
+            }
+        }
+
+        private bool TryDecodeAndApplyFromBytes(
+            string filePath,
+            byte[] bytes,
+            string iccPath,
+            bool useCursorMonitor,
+            bool resetViewport,
+            out string errorMsg)
+        {
+            errorMsg = null;
+            MemoryStream ms = null;
+            try
+            {
+                ms = new MemoryStream(bytes);
                 BitmapDecoder decoder = BitmapDecoder.Create(
                     ms,
                     BitmapCreateOptions.PreservePixelFormat,
@@ -727,15 +1202,17 @@ namespace MiniView
                 if (decoder.Frames == null || decoder.Frames.Count == 0)
                 {
                     ms.Dispose();
+                    errorMsg = "图片不含有效帧";
                     return false;
                 }
 
-                string iccPath = NativeMethods.GetMonitorIccProfile(useCursorMonitor ? IntPtr.Zero : hwnd);
                 string ext = Path.GetExtension(filePath);
-
                 if (string.Equals(ext, ".gif", StringComparison.OrdinalIgnoreCase) && decoder.Frames.Count > 1)
                 {
-                    gifSession = new GifAnimationSession(ms, decoder, iccPath);
+                    GifAnimationSession newSession = new GifAnimationSession(ms, decoder, iccPath);
+                    ms = null; // 交由 GifAnimationSession 接管生命周期
+                    StopGif();
+                    gifSession = newSession;
                     imageControl.Source = gifSession.TargetBitmap;
                     imgW = gifSession.PixelWidth;
                     imgH = gifSession.PixelHeight;
@@ -744,20 +1221,61 @@ namespace MiniView
                 {
                     BitmapSource bmp = ImageLoader.LoadStaticFrame(decoder.Frames[0], iccPath);
                     ms.Dispose();
+                    ms = null;
+                    StopGif();
                     imageControl.Source = bmp;
                     imgW = Math.Max(1, bmp.PixelWidth);
                     imgH = Math.Max(1, bmp.PixelHeight);
+                    prefetchCache.PutStatic(filePath, iccPath, bmp);
                 }
 
+                currentFilePath = filePath;
+                currentIccPath = iccPath;
                 Title = Path.GetFileName(filePath);
-                ResetView(useCursorMonitor);
+                if (resetViewport) ResetView(useCursorMonitor);
+                else UpdateVisualTransform();
                 return true;
             }
             catch (Exception ex)
             {
-                MessageBox.Show("无法打开图片：" + Path.GetFileName(filePath) + "\r\n" + ex.Message,
-                    "MiniView", MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (ms != null) ms.Dispose();
+                errorMsg = ex.Message;
                 return false;
+            }
+        }
+
+        private void SchedulePrefetch()
+        {
+            if (folderFiles.Count <= 1 || currentFileIndex < 0)
+            {
+                prefetchCache.UpdateTargets(currentFilePath, null, null, currentIccPath);
+                return;
+            }
+
+            int count = folderFiles.Count;
+            string nextPath = folderFiles[(currentFileIndex + 1) % count];
+            string prevPath = folderFiles[(currentFileIndex - 1 + count) % count];
+            prefetchCache.UpdateTargets(currentFilePath, nextPath, prevPath, currentIccPath);
+        }
+
+        private void CheckAndUpdateMonitorIcc()
+        {
+            if (!Config.EnableIccColorManagement || string.IsNullOrEmpty(currentFilePath) || hwnd == IntPtr.Zero)
+                return;
+
+            string newIcc = NativeMethods.GetMonitorIccProfile(hwnd);
+            if (string.Equals(newIcc ?? string.Empty, currentIccPath ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            string err;
+            if (File.Exists(currentFilePath) && LoadImageAt(currentFilePath, false, false, true, out err))
+            {
+                SchedulePrefetch();
+            }
+            else
+            {
+                currentIccPath = newIcc;
+                SchedulePrefetch();
             }
         }
 
@@ -766,14 +1284,39 @@ namespace MiniView
             if (folderFiles.Count <= 1) return;
 
             int count = folderFiles.Count;
-            for (int attempt = 0; attempt < count; attempt++)
+            int candidateIndex = currentFileIndex;
+            int skippedCount = 0;
+            string lastSkippedName = null;
+
+            for (int attempt = 0; attempt < count - 1; attempt++)
             {
-                currentFileIndex = (currentFileIndex + step + count) % count;
-                string target = folderFiles[currentFileIndex];
-                if (File.Exists(target) && LoadImageAt(target, false))
+                candidateIndex = (candidateIndex + step + count) % count;
+                string target = folderFiles[candidateIndex];
+                string err;
+
+                if (File.Exists(target) && LoadImageAt(target, false, true, true, out err))
                 {
+                    currentFileIndex = candidateIndex;
+                    SchedulePrefetch();
+
+                    if (skippedCount == 1)
+                    {
+                        ShowNotice("已跳过损坏文件: " + lastSkippedName);
+                    }
+                    else if (skippedCount > 1)
+                    {
+                        ShowNotice(string.Format("已跳过 {0} 个损坏文件", skippedCount));
+                    }
                     return;
                 }
+
+                skippedCount++;
+                lastSkippedName = Path.GetFileName(target);
+            }
+
+            if (skippedCount > 0)
+            {
+                ShowNotice("未找到其他可打开的图片（其余文件已损坏或不支持）");
             }
         }
 
@@ -1013,12 +1556,17 @@ namespace MiniView
             {
                 isDragging = false;
                 if (IsMouseCaptured) ReleaseMouseCapture();
+                CheckAndUpdateMonitorIcc();
             }
         }
 
         private void OnLostMouseCapture(object sender, MouseEventArgs e)
         {
-            isDragging = false;
+            if (isDragging)
+            {
+                isDragging = false;
+                CheckAndUpdateMonitorIcc();
+            }
         }
 
         private void OnPreviewKeyDown(object sender, KeyEventArgs e)
