@@ -34,6 +34,16 @@ namespace VmChatApp
         }
     }
 
+    public class FileBubbleHandle
+    {
+        public Label StatusLabel;
+        public ProgressBar ProgressBar;
+        public LinkLabel ActionLink;
+        public string TempPath;
+        public string FileName;
+        public long FileSize;
+    }
+
     public class ChatForm : Form
     {
         [DllImport("user32.dll")]
@@ -41,10 +51,24 @@ namespace VmChatApp
 
         private const byte TYPE_TEXT = 1;
         private const byte TYPE_IMAGE = 2;
-        private const int MAX_TEXT_BYTES = 2 * 1024 * 1024;   // 2 MB
-        private const int MAX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB
+        private const byte TYPE_FILE = 3;
+
+        private const int MAX_TEXT_BYTES = 2 * 1024 * 1024;           // 2 MB
+        private const int MAX_IMAGE_BYTES = 20 * 1024 * 1024;         // 20 MB
+        private const long MAX_FILE_BYTES = 1024L * 1024 * 1024;      // 1 GB
+        private const long DRAG_IMAGE_PREVIEW_LIMIT = 10L * 1024 * 1024; // 10 MB
+        private const int MAX_FILENAME_BYTES = 1024;
+        private const int STREAM_CHUNK_SIZE = 64 * 1024;              // 64 KB
+
         private const string FW_RULE_NAME = "Allow-Host-VmChat";
         private const string FW_REMOTE_SUBNET = "172.16.0.0/12";
+
+        private static readonly string[] RESERVED_WIN_NAMES = new string[]
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
 
         private readonly float _dpi;
         private readonly Font _fontHero;
@@ -52,6 +76,7 @@ namespace VmChatApp
         private readonly Font _fontMain;
         private readonly Font _fontBold;
         private readonly Font _fontSmall;
+        private readonly string _tempRecvDir;
 
         // 两套顶层视图：角色选择页 / 聊天主界面
         private Panel rolePanel;
@@ -90,13 +115,16 @@ namespace VmChatApp
         private SmoothFlowPanel chatPanel;
         private TextBox txtInput;
         private Button btnSend;
-        private Button btnImgFile;
         private Button btnImgClip;
+        private Button btnImgFile;
+        private Button btnSendFile;
         private ToolTip toolTip;
 
         private readonly object _stateLock = new object();
         private readonly object _sendLock = new object();
+        private readonly object _tempLock = new object();
         private readonly List<Bitmap> _ownedBitmaps = new List<Bitmap>();
+        private readonly List<string> _tempFiles = new List<string>();
 
         private AppRole _role = AppRole.None;
         private string _localVmIp = null;
@@ -113,6 +141,7 @@ namespace VmChatApp
             _fontMain = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Regular);
             _fontBold = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
             _fontSmall = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular);
+            _tempRecvDir = Path.Combine(Path.GetTempPath(), "VmChat_Recv");
 
             AutoScaleMode = AutoScaleMode.None;
             Text = "VmChat - 选择运行角色";
@@ -370,7 +399,7 @@ namespace VmChatApp
                 "主动连接端  ·  零入站端口开放",
                 "• 主动向虚拟机发起单条双向连接，不破坏宿主机防火墙隔离\r\n" +
                 "• 自动查找 Hyper-V 虚拟机 IP，免手查网段\r\n" +
-                "• 建链后双方实时互发文本、截图与图片文件",
+                "• 建链后双方实时互发文本、截图与文件（单文件最大 1 GB）",
                 "进入宿主机模式  →",
                 colPrimary,
                 Color.FromArgb(247, 251, 255),
@@ -383,7 +412,7 @@ namespace VmChatApp
                 "被动监听端  ·  仅放行私网段",
                 "• 在沙盒虚拟机内监听端口，等待宿主机主动连入\r\n" +
                 "• 界面内置一键放行 172.16.0.0/12 私网端口\r\n" +
-                "• 自动展示本机私网 IP，随时一键复制备用",
+                "• 收到文件暂存隔离临时区，手动点“另存为”才落盘",
                 "进入虚拟机模式  →",
                 colTeal,
                 Color.FromArgb(244, 252, 250),
@@ -544,16 +573,22 @@ namespace VmChatApp
             composerTop.BackColor = Color.White;
             composerTop.WrapContents = false;
 
-            btnImgClip = CreateFlatButton("发剪贴板图片", 122, 30, colSecBg, colSecFg, colBorder, colSecHover);
+            btnImgClip = CreateFlatButton("发剪贴板图", 104, 30, colSecBg, colSecFg, colBorder, colSecHover);
             btnImgClip.Font = _fontSmall;
-            btnImgClip.Margin = new Padding(0, 0, S(10), 0);
+            btnImgClip.Margin = new Padding(0, 0, S(8), 0);
 
-            btnImgFile = CreateFlatButton("选择图片文件", 122, 30, colSecBg, colSecFg, colBorder, colSecHover);
+            btnImgFile = CreateFlatButton("发预览图", 92, 30, colSecBg, colSecFg, colBorder, colSecHover);
             btnImgFile.Font = _fontSmall;
-            btnImgFile.Margin = new Padding(0, 0, S(14), 0);
+            btnImgFile.Margin = new Padding(0, 0, S(8), 0);
+            toolTip.SetToolTip(btnImgFile, "发送可直接在聊天框内预览和一键复制的图片");
+
+            btnSendFile = CreateFlatButton("选择文件", 92, 30, colSecBg, colSecFg, colBorder, colSecHover);
+            btnSendFile.Font = _fontSmall;
+            btnSendFile.Margin = new Padding(0, 0, S(14), 0);
+            toolTip.SetToolTip(btnSendFile, "原样流式发送任意文件（支持多选，单文件最大 1 GB）");
 
             Label lblComposerHint = new Label();
-            lblComposerHint.Text = "支持在下方直接 Ctrl+V 贴图，或将图片文件拖入窗口";
+            lblComposerHint.Text = "支持 Ctrl+V 贴图，或直接将任意文件 / 图片拖入窗口发送";
             lblComposerHint.Font = _fontSmall;
             lblComposerHint.ForeColor = Color.FromArgb(135, 145, 158);
             lblComposerHint.AutoSize = true;
@@ -561,6 +596,7 @@ namespace VmChatApp
 
             composerTop.Controls.Add(btnImgClip);
             composerTop.Controls.Add(btnImgFile);
+            composerTop.Controls.Add(btnSendFile);
             composerTop.Controls.Add(lblComposerHint);
 
             Panel composerFooter = new Panel();
@@ -663,6 +699,7 @@ namespace VmChatApp
             btnSend.Click += delegate { SendTextFromInput(); };
             btnImgClip.Click += delegate { SendClipboardImage(); };
             btnImgFile.Click += delegate { PickAndSendImage(); };
+            btnSendFile.Click += delegate { PickAndSendFiles(); };
 
             txtPort.TextChanged += delegate
             {
@@ -683,6 +720,7 @@ namespace VmChatApp
             {
                 StopAll(null);
                 DisposeBitmaps();
+                CleanupTempFiles();
                 _fontHero.Dispose();
                 _fontCardTitle.Dispose();
                 _fontMain.Dispose();
@@ -754,7 +792,6 @@ namespace VmChatApp
 
             topBar.SuspendLayout();
 
-            // 彻底隐藏与当前角色无关的控件
             lblIp.Visible = isHost;
             ipWrap.Visible = isHost;
             btnFindIp.Visible = isHost;
@@ -1367,7 +1404,7 @@ namespace VmChatApp
                         _stream = client.GetStream();
                     }
 
-                    SetStatus("已连接到虚拟机 " + ip + ":" + port + "，现在可以双向收发消息和图片", Color.FromArgb(216, 243, 224));
+                    SetStatus("已连接到虚拟机 " + ip + ":" + port + "，现在可以双向收发消息、图片与文件", Color.FromArgb(216, 243, 224));
                     AddSystemNote("已建立双向连接 (" + ip + ":" + port + ")");
                     ReceiveLoop(client, false, ip + ":" + port);
                 }
@@ -1389,17 +1426,18 @@ namespace VmChatApp
             try
             {
                 NetworkStream stream = myClient.GetStream();
-                byte[] header = new byte[5];
+                byte[] typeBuf = new byte[1];
+                byte[] len4Buf = new byte[4];
 
                 while (_running)
                 {
-                    if (!ReadExact(stream, header, 5)) break;
-
-                    byte msgType = header[0];
-                    int len = (header[1] << 24) | (header[2] << 16) | (header[3] << 8) | header[4];
+                    if (!ReadExact(stream, typeBuf, 1)) break;
+                    byte msgType = typeBuf[0];
 
                     if (msgType == TYPE_TEXT)
                     {
+                        if (!ReadExact(stream, len4Buf, 4)) break;
+                        int len = ReadInt32BigEndian(len4Buf);
                         if (len < 0 || len > MAX_TEXT_BYTES)
                             throw new InvalidDataException("文本体积超限");
 
@@ -1410,6 +1448,8 @@ namespace VmChatApp
                     }
                     else if (msgType == TYPE_IMAGE)
                     {
+                        if (!ReadExact(stream, len4Buf, 4)) break;
+                        int len = ReadInt32BigEndian(len4Buf);
                         if (len <= 0 || len > MAX_IMAGE_BYTES)
                             throw new InvalidDataException("图片体积超限");
 
@@ -1422,9 +1462,13 @@ namespace VmChatApp
                         else
                             AddSystemNote("收到无法解析的图片数据，已忽略");
                     }
+                    else if (msgType == TYPE_FILE)
+                    {
+                        if (!ReceiveFileFrame(stream)) break;
+                    }
                     else
                     {
-                        throw new InvalidDataException("未知消息类型: " + msgType);
+                        throw new InvalidDataException("未知消息类型: " + msgType + "（请确保两端均已更新到新版 VmChat）");
                     }
                 }
             }
@@ -1461,6 +1505,104 @@ namespace VmChatApp
             }
         }
 
+        private bool ReceiveFileFrame(NetworkStream stream)
+        {
+            byte[] nameLenBuf = new byte[2];
+            if (!ReadExact(stream, nameLenBuf, 2)) return false;
+            int nameLen = (nameLenBuf[0] << 8) | nameLenBuf[1];
+            if (nameLen <= 0 || nameLen > MAX_FILENAME_BYTES)
+                throw new InvalidDataException("文件名长度异常");
+
+            byte[] nameBytes = new byte[nameLen];
+            if (!ReadExact(stream, nameBytes, nameLen)) return false;
+            string safeName = SanitizeFileName(Encoding.UTF8.GetString(nameBytes));
+
+            byte[] sizeBuf = new byte[8];
+            if (!ReadExact(stream, sizeBuf, 8)) return false;
+            long fileSize = ReadInt64BigEndian(sizeBuf);
+            if (fileSize < 0 || fileSize > MAX_FILE_BYTES)
+                throw new InvalidDataException("文件大小超过 1 GB 上限或数据异常");
+
+            Directory.CreateDirectory(_tempRecvDir);
+            string tempPath = Path.Combine(_tempRecvDir, "recv_" + Guid.NewGuid().ToString("N") + ".tmp");
+            FileBubbleHandle handle = CreateFileBubbleSync(false, safeName, fileSize, tempPath, null, "接收中 0%");
+
+            bool completed = false;
+            try
+            {
+                byte[] buf = new byte[STREAM_CHUNK_SIZE];
+                long remaining = fileSize;
+                long received = 0;
+                int lastTick = Environment.TickCount;
+
+                using (FileStream fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    while (remaining > 0)
+                    {
+                        int want = (int)Math.Min((long)buf.Length, remaining);
+                        int n = stream.Read(buf, 0, want);
+                        if (n <= 0)
+                        {
+                            UpdateFileBubble(handle, 0, "接收中断（连接已关闭）", false, true);
+                            return false;
+                        }
+                        fs.Write(buf, 0, n);
+                        remaining -= n;
+                        received += n;
+
+                        int now = Environment.TickCount;
+                        if (remaining == 0 || unchecked(now - lastTick) >= 100)
+                        {
+                            lastTick = now;
+                            int pct = fileSize > 0 ? (int)((received * 100L) / fileSize) : 100;
+                            UpdateFileBubble(handle, pct, "接收中 " + pct + "%", false, false);
+                        }
+                    }
+                    fs.Flush();
+                }
+
+                lock (_tempLock) { _tempFiles.Add(tempPath); }
+                completed = true;
+                UpdateFileBubble(handle, 100, "已接收（暂存隔离区，点击“另存为”保存）", true, false);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                UpdateFileBubble(handle, 0, "接收失败: " + ex.Message, false, true);
+                throw;
+            }
+            finally
+            {
+                if (!completed)
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                }
+            }
+        }
+
+        private static int ReadInt32BigEndian(byte[] b)
+        {
+            return (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+        }
+
+        private static long ReadInt64BigEndian(byte[] b)
+        {
+            long v = 0;
+            for (int i = 0; i < 8; i++)
+            {
+                v = (v << 8) | b[i];
+            }
+            return v;
+        }
+
+        private static void WriteInt64BigEndian(byte[] b, int offset, long value)
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                b[offset + i] = (byte)((value >> ((7 - i) * 8)) & 0xFF);
+            }
+        }
+
         private static bool ReadExact(NetworkStream stream, byte[] buffer, int count)
         {
             int offset = 0;
@@ -1471,6 +1613,52 @@ namespace VmChatApp
                 offset += n;
             }
             return true;
+        }
+
+        private static string SanitizeFileName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "file.bin";
+            string name = raw.Replace('\\', '/');
+            int slash = name.LastIndexOf('/');
+            if (slash >= 0) name = name.Substring(slash + 1);
+
+            char[] invalid = Path.GetInvalidFileNameChars();
+            StringBuilder sb = new StringBuilder(name.Length);
+            for (int i = 0; i < name.Length; i++)
+            {
+                char ch = name[i];
+                bool bad = ch < 32;
+                if (!bad)
+                {
+                    for (int j = 0; j < invalid.Length; j++)
+                    {
+                        if (ch == invalid[j]) { bad = true; break; }
+                    }
+                }
+                sb.Append(bad ? '_' : ch);
+            }
+
+            string clean = sb.ToString().Trim().TrimEnd('.');
+            if (clean.Length == 0 || clean == "." || clean == "..") return "file.bin";
+
+            string baseName = Path.GetFileNameWithoutExtension(clean).ToUpperInvariant();
+            for (int i = 0; i < RESERVED_WIN_NAMES.Length; i++)
+            {
+                if (baseName == RESERVED_WIN_NAMES[i])
+                {
+                    clean = "_" + clean;
+                    break;
+                }
+            }
+            return clean;
+        }
+
+        private static string FormatFileSize(long bytes)
+        {
+            if (bytes < 1024L) return bytes + " B";
+            if (bytes < 1024L * 1024) return (bytes / 1024.0).ToString("0.0") + " KB";
+            if (bytes < 1024L * 1024 * 1024) return (bytes / (1024.0 * 1024.0)).ToString("0.00") + " MB";
+            return (bytes / (1024.0 * 1024.0 * 1024.0)).ToString("0.00") + " GB";
         }
 
         private static Bitmap DecodeBitmapSafely(byte[] bytes)
@@ -1564,6 +1752,111 @@ namespace VmChatApp
             });
         }
 
+        private void SendFileByPath(string path)
+        {
+            if (!IsConnected())
+            {
+                AddSystemNote("尚未建立连接，无法发送文件");
+                return;
+            }
+
+            if (!File.Exists(path))
+            {
+                AddSystemNote("文件不存在: " + path);
+                return;
+            }
+
+            FileInfo fi;
+            try
+            {
+                fi = new FileInfo(path);
+            }
+            catch (Exception ex)
+            {
+                AddSystemNote("无法读取文件信息: " + ex.Message);
+                return;
+            }
+
+            if (fi.Length > MAX_FILE_BYTES)
+            {
+                MessageBox.Show("文件 " + fi.Name + " 超过单文件 1 GB 上限。", "提示");
+                return;
+            }
+
+            string fileName = SanitizeFileName(fi.Name);
+            byte[] nameBytes = Encoding.UTF8.GetBytes(fileName);
+            if (nameBytes.Length > MAX_FILENAME_BYTES)
+            {
+                MessageBox.Show("文件名过长，请重命名后再发送。", "提示");
+                return;
+            }
+
+            long fileSize = fi.Length;
+            FileBubbleHandle handle = CreateFileBubbleSync(true, fileName, fileSize, null, path, "排队等待发送...");
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    byte[] header = new byte[1 + 2 + nameBytes.Length + 8];
+                    header[0] = TYPE_FILE;
+                    header[1] = (byte)((nameBytes.Length >> 8) & 0xFF);
+                    header[2] = (byte)(nameBytes.Length & 0xFF);
+                    Buffer.BlockCopy(nameBytes, 0, header, 3, nameBytes.Length);
+                    WriteInt64BigEndian(header, 3 + nameBytes.Length, fileSize);
+
+                    byte[] buf = new byte[STREAM_CHUNK_SIZE];
+                    long sent = 0;
+                    int lastTick = Environment.TickCount;
+
+                    lock (_sendLock)
+                    {
+                        NetworkStream stream;
+                        lock (_stateLock) { stream = _stream; }
+                        if (stream == null)
+                        {
+                            UpdateFileBubble(handle, 0, "发送失败：连接已断开", false, true);
+                            return;
+                        }
+
+                        UpdateFileBubble(handle, 0, "发送中 0%", false, false);
+                        stream.Write(header, 0, header.Length);
+
+                        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        {
+                            long remaining = fileSize;
+                            while (remaining > 0)
+                            {
+                                int want = (int)Math.Min((long)buf.Length, remaining);
+                                int n = fs.Read(buf, 0, want);
+                                if (n <= 0)
+                                    throw new EndOfStreamException("文件在传输期间被修改或截断");
+
+                                stream.Write(buf, 0, n);
+                                remaining -= n;
+                                sent += n;
+
+                                int now = Environment.TickCount;
+                                if (remaining == 0 || unchecked(now - lastTick) >= 100)
+                                {
+                                    lastTick = now;
+                                    int pct = fileSize > 0 ? (int)((sent * 100L) / fileSize) : 100;
+                                    UpdateFileBubble(handle, pct, "发送中 " + pct + "%", false, false);
+                                }
+                            }
+                        }
+                        stream.Flush();
+                    }
+
+                    UpdateFileBubble(handle, 100, "已发送", true, false);
+                }
+                catch (Exception ex)
+                {
+                    UpdateFileBubble(handle, 0, "发送失败: " + ex.Message, false, true);
+                }
+            });
+        }
+
         // ==================== 消息发送与气泡渲染 ====================
 
         private string GetPeerName()
@@ -1613,11 +1906,28 @@ namespace VmChatApp
         {
             using (OpenFileDialog dlg = new OpenFileDialog())
             {
-                dlg.Title = "选择要发送的图片";
+                dlg.Title = "选择要发送的预览图片";
                 dlg.Filter = "图片文件|*.png;*.jpg;*.jpeg;*.bmp;*.gif";
                 if (dlg.ShowDialog() == DialogResult.OK)
                 {
                     SendImageFile(dlg.FileName);
+                }
+            }
+        }
+
+        private void PickAndSendFiles()
+        {
+            using (OpenFileDialog dlg = new OpenFileDialog())
+            {
+                dlg.Title = "选择要原样发送的文件（可多选）";
+                dlg.Filter = "所有文件|*.*";
+                dlg.Multiselect = true;
+                if (dlg.ShowDialog() == DialogResult.OK)
+                {
+                    for (int i = 0; i < dlg.FileNames.Length; i++)
+                    {
+                        SendFileByPath(dlg.FileNames[i]);
+                    }
                 }
             }
         }
@@ -1660,7 +1970,7 @@ namespace VmChatApp
                 if (pngBytes.Length > MAX_IMAGE_BYTES)
                 {
                     copy.Dispose();
-                    MessageBox.Show("图片转为 PNG 后超过 20 MB 上限。", "提示");
+                    MessageBox.Show("图片转为 PNG 后超过 20 MB 上限，请改用“选择文件”原样发送。", "提示");
                     return;
                 }
 
@@ -1701,11 +2011,31 @@ namespace VmChatApp
 
             for (int i = 0; i < files.Length; i++)
             {
-                string ext = Path.GetExtension(files[i]).ToLowerInvariant();
-                if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".gif")
+                string f = files[i];
+                if (Directory.Exists(f))
                 {
-                    SendImageFile(files[i]);
+                    AddSystemNote("暂不支持直接拖入文件夹，请打包为压缩包后再发: " + Path.GetFileName(f));
+                    continue;
                 }
+                if (!File.Exists(f)) continue;
+
+                string ext = Path.GetExtension(f).ToLowerInvariant();
+                bool isPreviewImg = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".gif");
+                if (isPreviewImg)
+                {
+                    try
+                    {
+                        long len = new FileInfo(f).Length;
+                        if (len <= DRAG_IMAGE_PREVIEW_LIMIT)
+                        {
+                            SendImageFile(f);
+                            continue;
+                        }
+                    }
+                    catch { }
+                }
+
+                SendFileByPath(f);
             }
         }
 
@@ -1938,6 +2268,230 @@ namespace VmChatApp
             });
         }
 
+        private FileBubbleHandle CreateFileBubbleSync(
+            bool isMe,
+            string fileName,
+            long fileSize,
+            string tempPath,
+            string localSourcePath,
+            string initialStatus)
+        {
+            FileBubbleHandle handle = null;
+            MethodInvoker builder = delegate
+            {
+                int rowWidth = GetRowWidth();
+                int padX = S(14);
+                int padY = S(10);
+                int bubbleW = Math.Max(S(330), Math.Min(S(460), (int)(rowWidth * 0.76)));
+
+                Panel row = new Panel();
+                row.Width = rowWidth;
+                row.Margin = new Padding(0, S(6), 0, S(6));
+                row.Tag = isMe ? "me" : "other";
+
+                Panel bubble = CreateBubbleShell(isMe);
+
+                FlowLayoutPanel header = new FlowLayoutPanel();
+                header.AutoSize = true;
+                header.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                header.Size = Size.Empty;
+                header.WrapContents = false;
+                header.Location = new Point(padX, padY);
+                header.Margin = new Padding(0);
+                header.Padding = new Padding(0);
+                header.BackColor = bubble.BackColor;
+
+                Label lblMeta = new Label();
+                lblMeta.Text = (isMe ? "我" : GetPeerName()) + "  " + DateTime.Now.ToString("HH:mm:ss");
+                lblMeta.ForeColor = Color.FromArgb(115, 125, 138);
+                lblMeta.Font = _fontSmall;
+                lblMeta.AutoSize = true;
+                lblMeta.Margin = new Padding(0, 0, S(12), 0);
+
+                LinkLabel lnkAction = new LinkLabel();
+                lnkAction.Font = _fontSmall;
+                lnkAction.LinkColor = Color.FromArgb(0, 102, 192);
+                lnkAction.DisabledLinkColor = Color.FromArgb(160, 168, 178);
+                lnkAction.LinkBehavior = LinkBehavior.HoverUnderline;
+                lnkAction.AutoSize = true;
+                lnkAction.Margin = new Padding(0);
+
+                if (isMe)
+                {
+                    lnkAction.Text = "定位原文件";
+                    lnkAction.Enabled = !string.IsNullOrEmpty(localSourcePath);
+                    string srcCapture = localSourcePath;
+                    lnkAction.Click += delegate
+                    {
+                        try
+                        {
+                            if (!string.IsNullOrEmpty(srcCapture) && File.Exists(srcCapture))
+                                Process.Start("explorer.exe", "/select,\"" + srcCapture + "\"");
+                        }
+                        catch { }
+                    };
+                }
+                else
+                {
+                    lnkAction.Text = "另存为";
+                    lnkAction.Enabled = false;
+                    string tmpCapture = tempPath;
+                    string nameCapture = fileName;
+                    lnkAction.Click += delegate { SaveReceivedFile(tmpCapture, nameCapture); };
+                }
+
+                header.Controls.Add(lblMeta);
+                header.Controls.Add(lnkAction);
+
+                Size headerSize = header.GetPreferredSize(Size.Empty);
+                header.Size = headerSize;
+                int headerH = Math.Max(S(20), headerSize.Height);
+                int bodyTop = padY + headerH + S(10);
+
+                string ext = Path.GetExtension(fileName).TrimStart('.').ToUpperInvariant();
+                if (ext.Length == 0) ext = "FILE";
+                if (ext.Length > 4) ext = ext.Substring(0, 4);
+
+                int badgeW = S(48);
+                int badgeH = S(48);
+                Label lblExt = new Label();
+                lblExt.Text = ext;
+                lblExt.Font = _fontBold;
+                lblExt.ForeColor = isMe ? Color.FromArgb(0, 96, 178) : Color.FromArgb(16, 124, 108);
+                lblExt.BackColor = isMe ? Color.FromArgb(196, 224, 250) : Color.FromArgb(232, 245, 242);
+                lblExt.TextAlign = ContentAlignment.MiddleCenter;
+                lblExt.Location = new Point(padX, bodyTop);
+                lblExt.Size = new Size(badgeW, badgeH);
+
+                int textLeft = padX + badgeW + S(12);
+                int textWidth = Math.Max(S(140), bubbleW - textLeft - padX);
+
+                Label lblName = new Label();
+                lblName.Text = fileName;
+                lblName.Font = _fontBold;
+                lblName.ForeColor = Color.FromArgb(26, 32, 40);
+                lblName.BackColor = bubble.BackColor;
+                lblName.AutoEllipsis = true;
+                lblName.Location = new Point(textLeft, bodyTop + S(2));
+                lblName.Size = new Size(textWidth, S(22));
+                toolTip.SetToolTip(lblName, fileName);
+
+                Label lblSub = new Label();
+                lblSub.Text = FormatFileSize(fileSize) + "  ·  " + initialStatus;
+                lblSub.Font = _fontSmall;
+                lblSub.ForeColor = Color.FromArgb(100, 110, 124);
+                lblSub.BackColor = bubble.BackColor;
+                lblSub.AutoEllipsis = true;
+                lblSub.Location = new Point(textLeft, bodyTop + S(26));
+                lblSub.Size = new Size(textWidth, S(20));
+
+                ProgressBar pbar = new ProgressBar();
+                pbar.Minimum = 0;
+                pbar.Maximum = 100;
+                pbar.Value = 0;
+                pbar.Style = ProgressBarStyle.Continuous;
+                pbar.Location = new Point(padX, bodyTop + badgeH + S(10));
+                pbar.Size = new Size(bubbleW - padX * 2, S(10));
+
+                int bubbleH = pbar.Bottom + padY;
+
+                bubble.Controls.Add(header);
+                bubble.Controls.Add(lblExt);
+                bubble.Controls.Add(lblName);
+                bubble.Controls.Add(lblSub);
+                bubble.Controls.Add(pbar);
+                lblExt.BringToFront();
+                lblName.BringToFront();
+                lblSub.BringToFront();
+                pbar.BringToFront();
+
+                bubble.Size = new Size(bubbleW, bubbleH);
+                bubble.Location = new Point(isMe ? Math.Max(0, rowWidth - bubble.Width) : 0, 0);
+
+                row.Height = bubble.Height;
+                row.Controls.Add(bubble);
+                chatPanel.Controls.Add(row);
+                chatPanel.ScrollControlIntoView(row);
+
+                handle = new FileBubbleHandle();
+                handle.StatusLabel = lblSub;
+                handle.ProgressBar = pbar;
+                handle.ActionLink = lnkAction;
+                handle.TempPath = tempPath;
+                handle.FileName = fileName;
+                handle.FileSize = fileSize;
+            };
+
+            if (IsDisposed || !IsHandleCreated) return null;
+            if (InvokeRequired)
+            {
+                try { Invoke(builder); } catch { }
+            }
+            else
+            {
+                builder();
+            }
+            return handle;
+        }
+
+        private void UpdateFileBubble(FileBubbleHandle handle, int percent, string statusText, bool finished, bool failed)
+        {
+            if (handle == null) return;
+            Ui(delegate
+            {
+                int val = Math.Max(0, Math.Min(100, percent));
+                if (!handle.ProgressBar.IsDisposed)
+                {
+                    handle.ProgressBar.Value = val;
+                    if (finished || failed) handle.ProgressBar.Visible = false;
+                }
+                if (!handle.StatusLabel.IsDisposed)
+                {
+                    handle.StatusLabel.Text = FormatFileSize(handle.FileSize) + "  ·  " + statusText;
+                    if (failed)
+                        handle.StatusLabel.ForeColor = Color.FromArgb(185, 40, 40);
+                    else if (finished)
+                        handle.StatusLabel.ForeColor = Color.FromArgb(16, 124, 108);
+                }
+                if (!handle.ActionLink.IsDisposed && finished && !string.IsNullOrEmpty(handle.TempPath))
+                {
+                    handle.ActionLink.Enabled = true;
+                }
+            });
+        }
+
+        private void SaveReceivedFile(string tempPath, string suggestedName)
+        {
+            if (string.IsNullOrEmpty(tempPath) || !File.Exists(tempPath))
+            {
+                MessageBox.Show("临时文件已不存在（可能已被清屏清理），请让对方重新发送。", "提示");
+                return;
+            }
+
+            using (SaveFileDialog dlg = new SaveFileDialog())
+            {
+                dlg.Title = "保存接收到的文件";
+                dlg.Filter = "所有文件|*.*";
+                dlg.FileName = suggestedName;
+                if (dlg.ShowDialog() == DialogResult.OK)
+                {
+                    string target = dlg.FileName;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            File.Copy(tempPath, target, true);
+                            AddSystemNote("已保存文件到: " + target);
+                        }
+                        catch (Exception ex)
+                        {
+                            Ui(delegate { MessageBox.Show("保存文件失败: " + ex.Message, "错误"); });
+                        }
+                    });
+                }
+            }
+        }
+
         private void SaveBitmap(Bitmap bmp)
         {
             using (SaveFileDialog dlg = new SaveFileDialog())
@@ -1996,6 +2550,7 @@ namespace VmChatApp
             chatPanel.Controls.Clear();
             chatPanel.ResumeLayout();
             DisposeBitmaps();
+            CleanupTempFiles();
         }
 
         private static void ClearPictureBoxes(Control root)
@@ -2015,6 +2570,26 @@ namespace VmChatApp
                 try { _ownedBitmaps[i].Dispose(); } catch { }
             }
             _ownedBitmaps.Clear();
+        }
+
+        private void CleanupTempFiles()
+        {
+            List<string> snapshot;
+            lock (_tempLock)
+            {
+                snapshot = new List<string>(_tempFiles);
+                _tempFiles.Clear();
+            }
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                try { if (File.Exists(snapshot[i])) File.Delete(snapshot[i]); } catch { }
+            }
+            try
+            {
+                if (Directory.Exists(_tempRecvDir) && Directory.GetFileSystemEntries(_tempRecvDir).Length == 0)
+                    Directory.Delete(_tempRecvDir);
+            }
+            catch { }
         }
 
         private void Ui(MethodInvoker action)
