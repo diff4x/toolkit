@@ -58,6 +58,12 @@ namespace MiniView
         public const int SM_CXVIRTUALSCREEN = 78;
         public const int SM_CYVIRTUALSCREEN = 79;
 
+        private const uint FO_DELETE = 0x0003;
+        private const ushort FOF_SILENT = 0x0004;
+        private const ushort FOF_NOCONFIRMATION = 0x0010;
+        private const ushort FOF_ALLOWUNDO = 0x0040;
+        private const ushort FOF_WANTNUKEWARNING = 0x4000;
+
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT
         {
@@ -86,6 +92,34 @@ namespace MiniView
             public uint dwFlags;
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
             public string szDevice;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 1)]
+        private struct SHFILEOPSTRUCT32
+        {
+            public IntPtr hwnd;
+            public uint wFunc;
+            public string pFrom;
+            public string pTo;
+            public ushort fFlags;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fAnyOperationsAborted;
+            public IntPtr hNameMappings;
+            public string lpszProgressTitle;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct SHFILEOPSTRUCT64
+        {
+            public IntPtr hwnd;
+            public uint wFunc;
+            public string pFrom;
+            public string pTo;
+            public ushort fFlags;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fAnyOperationsAborted;
+            public IntPtr hNameMappings;
+            public string lpszProgressTitle;
         }
 
         [DllImport("user32.dll")]
@@ -123,6 +157,12 @@ namespace MiniView
 
         [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
         public static extern int StrCmpLogicalW(string psz1, string psz2);
+
+        [DllImport("shell32.dll", EntryPoint = "SHFileOperationW", CharSet = CharSet.Unicode)]
+        private static extern int SHFileOperation32(ref SHFILEOPSTRUCT32 lpFileOp);
+
+        [DllImport("shell32.dll", EntryPoint = "SHFileOperationW", CharSet = CharSet.Unicode)]
+        private static extern int SHFileOperation64(ref SHFILEOPSTRUCT64 lpFileOp);
 
         public static RECT GetVirtualScreenRect()
         {
@@ -199,6 +239,40 @@ namespace MiniView
             }
             catch { }
             return null;
+        }
+
+        public static bool MoveToRecycleBin(IntPtr ownerHwnd, string filePath, out bool aborted)
+        {
+            aborted = false;
+            if (string.IsNullOrEmpty(filePath)) return false;
+
+            string fullPath = Path.GetFullPath(filePath);
+            string doubleNullPath = fullPath + "\0\0";
+            ushort flags = (ushort)(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_WANTNUKEWARNING);
+
+            int result;
+            if (IntPtr.Size == 8)
+            {
+                SHFILEOPSTRUCT64 op = new SHFILEOPSTRUCT64();
+                op.hwnd = ownerHwnd;
+                op.wFunc = FO_DELETE;
+                op.pFrom = doubleNullPath;
+                op.fFlags = flags;
+                result = SHFileOperation64(ref op);
+                aborted = op.fAnyOperationsAborted;
+            }
+            else
+            {
+                SHFILEOPSTRUCT32 op = new SHFILEOPSTRUCT32();
+                op.hwnd = ownerHwnd;
+                op.wFunc = FO_DELETE;
+                op.pFrom = doubleNullPath;
+                op.fFlags = flags;
+                result = SHFileOperation32(ref op);
+                aborted = op.fAnyOperationsAborted;
+            }
+
+            return (result == 0 && !aborted && !File.Exists(fullPath));
         }
     }
 
@@ -382,6 +456,20 @@ namespace MiniView
                 cache.Clear();
                 pendingPaths.Clear();
                 keepPaths.Clear();
+            }
+        }
+
+        public void Remove(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath)) return;
+            lock (sync)
+            {
+                cache.Remove(filePath);
+                pendingPaths.RemoveAll(delegate(string p)
+                {
+                    return string.Equals(p, filePath, StringComparison.OrdinalIgnoreCase);
+                });
+                keepPaths.Remove(filePath);
             }
         }
 
@@ -1320,6 +1408,77 @@ namespace MiniView
             }
         }
 
+        private void DeleteCurrentImage()
+        {
+            if (isDragging || string.IsNullOrEmpty(currentFilePath)) return;
+
+            string targetPath = currentFilePath;
+            string deletedName = Path.GetFileName(targetPath);
+            bool alreadyMissing = !File.Exists(targetPath);
+
+            if (!alreadyMissing)
+            {
+                bool aborted;
+                bool deleted = NativeMethods.MoveToRecycleBin(hwnd, targetPath, out aborted);
+                if (aborted) return;
+                if (!deleted)
+                {
+                    ShowNotice("移至回收站失败: " + deletedName);
+                    return;
+                }
+            }
+
+            prefetchCache.Remove(targetPath);
+
+            int removedIndex = currentFileIndex;
+            if (removedIndex >= 0 && removedIndex < folderFiles.Count &&
+                string.Equals(folderFiles[removedIndex], targetPath, StringComparison.OrdinalIgnoreCase))
+            {
+                folderFiles.RemoveAt(removedIndex);
+            }
+            else
+            {
+                removedIndex = folderFiles.FindIndex(delegate(string p)
+                {
+                    return string.Equals(p, targetPath, StringComparison.OrdinalIgnoreCase);
+                });
+                if (removedIndex >= 0) folderFiles.RemoveAt(removedIndex);
+            }
+
+            if (folderFiles.Count == 0)
+            {
+                currentFileIndex = -1;
+                currentFilePath = null;
+                StopGif();
+                Close();
+                return;
+            }
+
+            if (removedIndex < 0) removedIndex = 0;
+            if (removedIndex >= folderFiles.Count) removedIndex = folderFiles.Count - 1;
+
+            int count = folderFiles.Count;
+            for (int offset = 0; offset < count; offset++)
+            {
+                int candidateIndex = (removedIndex + offset) % count;
+                string candidatePath = folderFiles[candidateIndex];
+                string err;
+
+                if (File.Exists(candidatePath) && LoadImageAt(candidatePath, false, true, true, out err))
+                {
+                    currentFileIndex = candidateIndex;
+                    SchedulePrefetch();
+                    ShowNotice((alreadyMissing ? "文件已不存在，已跳过: " : "已移至回收站: ") + deletedName);
+                    return;
+                }
+            }
+
+            currentFileIndex = -1;
+            currentFilePath = null;
+            StopGif();
+            Close();
+        }
+
         private void ResetView(bool useCursorMonitor)
         {
             NativeMethods.MONITORINFOEX mi = useCursorMonitor
@@ -1590,6 +1749,14 @@ namespace MiniView
             {
                 e.Handled = true;
                 ResetView(false);
+            }
+            else if (e.Key == Key.Delete)
+            {
+                e.Handled = true;
+                if (!e.IsRepeat)
+                {
+                    DeleteCurrentImage();
+                }
             }
         }
 
