@@ -1770,9 +1770,12 @@ namespace VmChatApp
 
                 FlowLayoutPanel header = new FlowLayoutPanel();
                 header.AutoSize = true;
+                header.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                header.Size = Size.Empty;
                 header.WrapContents = false;
                 header.Location = new Point(padX, padY);
                 header.Margin = new Padding(0);
+                header.Padding = new Padding(0);
                 header.BackColor = bubble.BackColor;
 
                 Label lblMeta = new Label();
@@ -1797,7 +1800,10 @@ namespace VmChatApp
                 header.Controls.Add(lblMeta);
                 header.Controls.Add(lnkCopy);
 
-                Size headerSize = header.PreferredSize;
+                Size headerSize = header.GetPreferredSize(Size.Empty);
+                header.Size = headerSize;
+                int headerH = Math.Max(S(20), headerSize.Height);
+
                 Size measured = TextRenderer.MeasureText(
                     display,
                     _fontMain,
@@ -1807,12 +1813,13 @@ namespace VmChatApp
 
                 int tbWidth = Math.Max(S(150), Math.Min(contentMaxWidth, measured.Width + S(18)));
                 int tbHeight = Math.Max(S(26), measured.Height + S(10));
-                int bodyTop = padY + headerSize.Height + S(8);
+                int bodyTop = padY + headerH + S(8);
 
                 TextBox tb = new TextBox();
                 tb.Text = display;
                 tb.Font = _fontMain;
                 tb.ReadOnly = true;
+                tb.TabStop = false;
                 tb.Multiline = true;
                 tb.WordWrap = true;
                 tb.BorderStyle = BorderStyle.None;
@@ -1826,6 +1833,7 @@ namespace VmChatApp
 
                 bubble.Controls.Add(header);
                 bubble.Controls.Add(tb);
+                tb.BringToFront();
                 bubble.Size = new Size(bubbleW, bubbleH);
                 bubble.Location = new Point(isMe ? Math.Max(0, rowWidth - bubble.Width) : 0, 0);
 
@@ -1861,9 +1869,12 @@ namespace VmChatApp
 
                 FlowLayoutPanel header = new FlowLayoutPanel();
                 header.AutoSize = true;
+                header.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                header.Size = Size.Empty;
                 header.WrapContents = false;
                 header.Location = new Point(padX, padY);
                 header.Margin = new Padding(0);
+                header.Padding = new Padding(0);
                 header.BackColor = bubble.BackColor;
 
                 Label lblMeta = new Label();
@@ -1898,8 +1909,10 @@ namespace VmChatApp
                 header.Controls.Add(lnkCopy);
                 header.Controls.Add(lnkSave);
 
-                Size headerSize = header.PreferredSize;
-                int imgTop = padY + headerSize.Height + S(10);
+                Size headerSize = header.GetPreferredSize(Size.Empty);
+                header.Size = headerSize;
+                int headerH = Math.Max(S(20), headerSize.Height);
+                int imgTop = padY + headerH + S(10);
 
                 PictureBox pb = new PictureBox();
                 pb.Image = bmp;
@@ -1914,6 +1927,7 @@ namespace VmChatApp
 
                 bubble.Controls.Add(header);
                 bubble.Controls.Add(pb);
+                pb.BringToFront();
                 bubble.Size = new Size(bubbleW, bubbleH);
                 bubble.Location = new Point(isMe ? Math.Max(0, rowWidth - bubble.Width) : 0, 0);
 
